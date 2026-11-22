@@ -518,12 +518,13 @@ pub fn parse_superisland_inbound(uuid: &str, pkg: &str, full_json: &str) -> Valu
 
     let is_end = terminate_value == TERMINATE_VALUE;
 
-    // pics：仅保留非空 string 值
+    // pics：仅保留非空白 string 值。空白与缺失同义——下游按「有值才绘制」处理，
+    // 保留空白串会让空图标占用键位，兜底图标的取值顺序随之错位。
     let mut pics_map = Map::new();
     if let Some(pics_obj) = obj.get("pics").and_then(|p| p.as_object()) {
         for (k, val) in pics_obj {
             if let Some(s) = val.as_str() {
-                if !s.is_empty() {
+                if !s.trim().is_empty() {
                     pics_map.insert(k.clone(), Value::String(s.to_string()));
                 }
             }
@@ -537,12 +538,14 @@ pub fn parse_superisland_inbound(uuid: &str, pkg: &str, full_json: &str) -> Valu
     }
     let source_key = parts.join("|");
 
-    let title_val = if title_raw.is_empty() {
+    // 标题与正文：空白与缺失同义。下游用「非空白才展示」判空，
+    // 一侧给空串、另一侧给 null 会让预置的兜底文本在两端表现不同。
+    let title_val = if title_raw.trim().is_empty() {
         Value::Null
     } else {
         Value::String(title_raw.to_string())
     };
-    let text_val = if text_raw.is_empty() {
+    let text_val = if text_raw.trim().is_empty() {
         Value::Null
     } else {
         Value::String(text_raw.to_string())
@@ -1242,6 +1245,34 @@ mod tests {
             .and_then(|x| x.as_i64())
             .unwrap();
         assert_eq!(sys_cur - when, 50_000, "合并后位置应为最新的 50s");
+    }
+
+    /// 空白与缺失必须同义：两端按「非空白才展示」判空，
+    /// 一侧给空串、另一侧给 null 会让预置的兜底文本与图标在两端表现不同。
+    #[test]
+    fn blank_fields_normalize_to_null() {
+        let payload = json!({
+            "packageName": "com.x",
+            "appName": "App",
+            "title": "   ",
+            "text": "",
+            "param_v2_raw": "  ",
+            "featureIdOverride": "k",
+            "pics": { "miui.focus.pic_a": "", "miui.focus.pic_b": "   ", "miui.focus.pic_c": "http://x" },
+        })
+        .to_string();
+        let v = parse_superisland_inbound("devA", "com.x", &payload);
+        assert!(
+            v["title"].is_null(),
+            "全空白的标题应为 null，实际 {:?}",
+            v["title"]
+        );
+        assert!(v["text"].is_null(), "空正文应为 null");
+        assert!(v["paramV2Raw"].is_null(), "全空白的 paramV2 应为 null");
+
+        let pics = v["pics"].as_object().expect("pics 应为对象");
+        assert_eq!(pics.len(), 1, "只应保留非空白的图片项，实际 {:?}", pics);
+        assert!(pics.contains_key("miui.focus.pic_c"), "应保留有效图片项");
     }
 
     #[test]
