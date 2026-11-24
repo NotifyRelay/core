@@ -77,7 +77,7 @@ pub fn pairing_resp_payload(
 /// ACCEPT 载荷（QUIC 控制帧 `CTRL_ACCEPT` 的明文）：uuid : coreVersion : enc_lt_pub。
 ///
 /// 接收方在 ACCEPT 阶段需要发起方的长期公钥以完成长期密钥派生，
-/// 否则 `device_keys.remote_pub_key` 为空，导致平台侧 deriveSharedSecret 失败。
+/// 否则 `device_keys.remote_pub_key` 为空，`complete_pairing_with_long_term_keys` 无法派生共享密钥。
 pub fn accept_payload(uuid: &str, lt_pub_key: &str) -> String {
     format!("{}:{}:{}", uuid, version::CORE_VERSION, lt_pub_key)
 }

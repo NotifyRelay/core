@@ -18,7 +18,10 @@ pub mod lifecycle;
 mod log_bridge;
 mod models;
 mod network;
+mod notify_forward;
+mod pairing_auth;
 mod persistence;
+mod placeholder_queue;
 mod processing;
 pub mod protocol;
 pub mod quic;
@@ -58,6 +61,8 @@ pub struct CoreContext {
     pub clipboard: clipboard::ClipboardState,
     pub app_sync: app_sync::AppSyncState,
     pub filter: filter::FilterState,
+    /// 锁屏延迟复刻的占位队列（远端入站登记、本机入队取消）
+    pub placeholders: placeholder_queue::PlaceholderQueue,
     /// 设备运行时状态统一注册表
     pub registry: device_registry::DeviceRegistry,
     /// 按对端 uuid 隔离的配对会话：
@@ -198,6 +203,7 @@ impl CoreContext {
             clipboard: clipboard::ClipboardState::new(),
             app_sync: app_sync::AppSyncState::new(),
             filter: filter::FilterState::new(),
+            placeholders: placeholder_queue::PlaceholderQueue::new(),
             registry: device_registry::DeviceRegistry::new(),
             device_ips: Mutex::new(HashMap::new()),
             device_addrs: Mutex::new(HashMap::new()),
@@ -553,6 +559,29 @@ impl Default for CoreContext {
 }
 
 pub type SafeContext = Mutex<CoreContext>;
+
+/// 测试脚手架：隔离的持久化库路径，供各测试模块共用。
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::PathBuf;
+
+    /// 进程内唯一的临时库路径；不同 tag 互不冲突。
+    pub(crate) fn temp_db_path(tag: &str) -> PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir()
+            .join(format!("nr_{}_{}_{}", std::process::id(), tag, nanos))
+            .join("rust_core.db")
+    }
+
+    /// 指定 tag 的独立上下文。
+    pub(crate) fn temp_ctx(tag: &str) -> crate::CoreContext {
+        crate::CoreContext::with_db_override(temp_db_path(tag))
+    }
+}
 
 // UniFFI 脚手架：生成 Kotlin 绑定所需的元数据与符号。
 // 由 gobley-uniffi-bindgen 0.3.7 从编译产物中读取。

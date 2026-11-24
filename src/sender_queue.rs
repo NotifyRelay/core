@@ -839,10 +839,7 @@ mod tests {
     }
 
     fn make_ctx(tag: &str) -> Mutex<crate::CoreContext> {
-        let p = std::env::temp_dir()
-            .join(format!("nrq_{}_{}", std::process::id(), tag))
-            .join("rust_core.db");
-        Mutex::new(crate::CoreContext::with_db_override(p))
+        Mutex::new(crate::test_support::temp_ctx(tag))
     }
 
     fn item_with_key(uuid: &str, header: &str, text: &str, key: &str) -> SendItem {
@@ -1110,10 +1107,7 @@ mod ctx_tests {
     use std::sync::Mutex;
 
     fn create_ctx() -> Mutex<crate::CoreContext> {
-        let p = std::env::temp_dir()
-            .join(format!("nrsq_ctx_{}", std::process::id()))
-            .join("rust_core.db");
-        Mutex::new(crate::CoreContext::with_db_override(p))
+        Mutex::new(crate::test_support::temp_ctx("sender_queue_ctx"))
     }
 
     #[test]

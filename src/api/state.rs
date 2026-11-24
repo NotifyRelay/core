@@ -31,14 +31,6 @@ impl Core {
         crate::crypto::ops::has_keypair(&mut guard)
     }
 
-    /// 由对端公钥派生共享密钥并登记设备密钥。
-    pub fn ecdh_derive_shared_secret(&self, peer_uuid: String, peer_pub_key_b64: String) -> bool {
-        let Ok(mut guard) = self.ctx().lock() else {
-            return false;
-        };
-        crate::crypto::ops::derive_shared_secret(&mut guard, &peer_uuid, &peer_pub_key_b64)
-    }
-
     // ===== 密钥管理 =====
 
     /// 迁移导入共享密钥（32 字节 AES 密钥）。

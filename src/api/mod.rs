@@ -10,6 +10,8 @@ use crate::SafeContext;
 
 mod callbacks;
 mod media;
+mod notify;
+mod pairing;
 mod send;
 mod state;
 mod util;
