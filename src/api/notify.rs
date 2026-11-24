@@ -27,6 +27,15 @@ pub fn should_forward_local_notification(
     )
 }
 
+/// 包名或应用名含自身标识即为自身通知。
+///
+/// 平台侧需要以同一口径做捷径判定（例如包名已命中时跳过应用名查询）时调用本入口，
+/// 不另存一份自身标识常量。
+#[uniffi::export]
+pub fn is_self_notification(package_name: String, app_name: String) -> bool {
+    crate::notify_forward::is_self_notification(&package_name, &app_name)
+}
+
 /// 通知历史记录键：时间 + 包名 + 来源设备。同键在历史表中原位替换。
 #[uniffi::export]
 pub fn notification_record_key(time: i64, package_name: String, device_uuid: String) -> String {
@@ -112,6 +121,22 @@ mod tests {
             "标题".into(),
             "内容".into(),
             vec![],
+        ));
+    }
+
+    #[test]
+    fn self_notification_matches_package_or_app_name() {
+        assert!(is_self_notification(
+            "com.xzyht.notifyrelay".into(),
+            "示例".into()
+        ));
+        assert!(is_self_notification(
+            "com.example.app".into(),
+            "NotifyRelay".into()
+        ));
+        assert!(!is_self_notification(
+            "com.example.app".into(),
+            "示例应用".into()
         ));
     }
 

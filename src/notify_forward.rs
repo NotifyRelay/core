@@ -185,8 +185,8 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
 
 /// 按给定顺序拼接 JSON 对象。
 ///
-/// 键为 `&str`、值为 [`Value`]，两者的序列化都不产生错误路径：写兜底值只会产出一条
-/// 字段值错误的报文，因此序列化失败按不可达处理，直接报错。
+/// 键经 [`json_string`] 转义、值走 [`Value`] 的 `Display`，两侧都不返回 `Result`，
+/// 因此没有失败分支，也不在 cdylib 边界产生 panic。
 fn encode_ordered(fields: &[(&str, Value)]) -> String {
     let mut out = String::with_capacity(64 + fields.len() * 24);
     out.push('{');
@@ -194,14 +194,19 @@ fn encode_ordered(fields: &[(&str, Value)]) -> String {
         if index > 0 {
             out.push(',');
         }
-        let key = serde_json::to_string(key).expect("JSON 对象键序列化不失败");
-        let value = serde_json::to_string(value).expect("JSON 字面量序列化不失败");
-        out.push_str(&key);
+        out.push_str(&json_string(key));
         out.push(':');
-        out.push_str(&value);
+        out.push_str(&value.to_string());
     }
     out.push('}');
     out
+}
+
+/// 把字符串编码为带引号的 JSON 字符串字面量。
+///
+/// `Value::String` 的 `Display` 与其余分支共用同一套转义规则。
+fn json_string(raw: &str) -> String {
+    Value::String(raw.to_string()).to_string()
 }
 
 #[cfg(test)]

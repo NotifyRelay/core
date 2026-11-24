@@ -48,7 +48,11 @@ pub fn locked_public_key(ctx: &CoreContext, uuid: &str) -> String {
 /// 未接受配对时返回 [`PresentedKey::Unpaired`]；已接受且公钥逐字相同时返回
 /// [`PresentedKey::Matched`]；其余（含对端未出示公钥而本机已锁定非空公钥）返回
 /// [`PresentedKey::Changed`]。
-pub fn evaluate_presented_key(ctx: &CoreContext, uuid: &str, presented: &str) -> PresentedKey {
+///
+/// 入口自行加载持久化：本函数可先于任何其它 core 调用（例如首个 HANDSHAKE）到达，
+/// 未加载时会把库内设备行读成空集，从而把已配对设备判成未配对。
+pub fn evaluate_presented_key(ctx: &mut CoreContext, uuid: &str, presented: &str) -> PresentedKey {
+    ctx.ensure_persistence_loaded();
     if !is_accepted(ctx, uuid) {
         return PresentedKey::Unpaired;
     }
@@ -66,6 +70,10 @@ pub fn evaluate_presented_key(ctx: &CoreContext, uuid: &str, presented: &str) ->
 /// `rename_device` 与运行时注册表。
 ///
 /// 密钥派生失败时返回 `false` 且不改动任何状态。
+///
+/// 派生成功即视为配对完成：密钥与认证态已在内存生效，库内设备行也已由派生流程写过一次。
+/// 本函数末尾的重写只补充展示元数据，其失败不影响返回值——返回 `false` 会让平台侧按
+/// 配对失败处理并唤醒等待者，与 core 已认定配对的结果相反；写库失败由后续 flush 兜底。
 pub fn complete_pairing(
     ctx: &mut CoreContext,
     uuid: &str,
@@ -98,7 +106,10 @@ pub fn complete_pairing(
     entry.public_key = remote_lt_pub_key.to_string();
     entry.is_accepted = true;
     entry.updated_at = now;
-    ctx.persist_device_row_now(uuid)
+    if !ctx.persist_device_row_now(uuid) {
+        log::warn!("配对完成但设备行落库失败，等待后续 flush: {}", uuid);
+    }
+    true
 }
 
 #[cfg(test)]
@@ -111,10 +122,10 @@ mod tests {
 
     #[test]
     fn unknown_device_is_unpaired() {
-        let c = ctx();
+        let mut c = ctx();
         assert!(!is_accepted(&c, "uuid-a"));
         assert_eq!(
-            evaluate_presented_key(&c, "uuid-a", "pub"),
+            evaluate_presented_key(&mut c, "uuid-a", "pub"),
             PresentedKey::Unpaired
         );
     }
@@ -129,7 +140,7 @@ mod tests {
         ));
         assert!(is_accepted(&c, "uuid-a"));
         assert_eq!(
-            evaluate_presented_key(&c, "uuid-a", &key),
+            evaluate_presented_key(&mut c, "uuid-a", &key),
             PresentedKey::Matched
         );
     }
@@ -142,13 +153,43 @@ mod tests {
         assert!(complete_pairing(&mut c, "uuid-a", &first, "设备A", ""));
         let other = peer_pub();
         assert_eq!(
-            evaluate_presented_key(&c, "uuid-a", &other),
+            evaluate_presented_key(&mut c, "uuid-a", &other),
             PresentedKey::Changed
         );
         // 对端未携带公钥时同样视为变更，不得沿用旧密钥
         assert_eq!(
-            evaluate_presented_key(&c, "uuid-a", ""),
+            evaluate_presented_key(&mut c, "uuid-a", ""),
             PresentedKey::Changed
+        );
+    }
+
+    #[test]
+    fn complete_pairing_succeeds_even_when_row_write_fails() {
+        // 库路径位于普通文件之下：目录无法创建，设备行落库必然失败
+        let blocker = crate::test_support::temp_db_path("pairing_auth_blocker");
+        std::fs::create_dir_all(blocker.parent().expect("临时路径应有父目录"))
+            .expect("应能创建临时目录");
+        std::fs::write(&blocker, b"").expect("应能写入占位文件");
+        let mut c = CoreContext::with_db_override(blocker.join("rust_core.db"));
+        crate::crypto::ops::generate_keypair(&mut c);
+        assert!(complete_pairing(&mut c, "uuid-a", &peer_pub(), "设备A", ""));
+        // 密钥与认证态已在内存生效，返回值不得与事实相反
+        assert!(is_accepted(&c, "uuid-a"));
+        std::fs::remove_file(&blocker).ok();
+    }
+
+    #[test]
+    fn evaluate_presented_key_loads_persisted_rows_on_first_call() {
+        let path = crate::test_support::temp_db_path("pairing_auth_reload");
+        let mut first = CoreContext::with_db_override(path.clone());
+        crate::crypto::ops::generate_keypair(&mut first);
+        let key = peer_pub();
+        assert!(complete_pairing(&mut first, "uuid-a", &key, "设备A", ""));
+        // 新上下文指向同一库文件：未显式加载时判定仍须读到库内设备行
+        let mut fresh = CoreContext::with_db_override(path);
+        assert_eq!(
+            evaluate_presented_key(&mut fresh, "uuid-a", &key),
+            PresentedKey::Matched
         );
     }
 

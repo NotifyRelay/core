@@ -14,10 +14,11 @@ impl Core {
     /// 返回 `"unpaired"` / `"matched"` / `"changed"`；上下文不可用时按 `"unpaired"`，
     /// 调用方据此走「需要配对」分支而不是沿用未知状态。
     pub fn evaluate_presented_key(&self, device_uuid: String, presented_key: String) -> String {
-        let Ok(guard) = self.ctx().lock() else {
+        let Ok(mut guard) = self.ctx().lock() else {
             return "unpaired".to_string();
         };
-        match crate::pairing_auth::evaluate_presented_key(&guard, &device_uuid, &presented_key) {
+        match crate::pairing_auth::evaluate_presented_key(&mut guard, &device_uuid, &presented_key)
+        {
             crate::pairing_auth::PresentedKey::Unpaired => "unpaired".to_string(),
             crate::pairing_auth::PresentedKey::Matched => "matched".to_string(),
             crate::pairing_auth::PresentedKey::Changed => "changed".to_string(),
