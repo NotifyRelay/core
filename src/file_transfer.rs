@@ -482,17 +482,28 @@ fn offer(
     // 等待对端 ACCEPT：接收端同意后才开始回 CHUNK
     let accept = match stream.read_frame(FRAME_TIMEOUT) {
         Ok(Some((_, payload))) => payload,
-        _ => {
+        Ok(None) => {
+            log::warn!("文件通道: 等待接收确认时对端关闭流 peer={target} xid={xid}");
             cleanup_outbound(inner, xid);
-            return failed_reply(&transfer_id, "timeout", "等待接收确认超时");
+            return failed_reply(&transfer_id, "timeout", "等待接收确认时对端关闭流");
+        }
+        Err(e) => {
+            log::warn!("文件通道: 等待接收确认失败 peer={target} xid={xid}: {e}");
+            cleanup_outbound(inner, xid);
+            return failed_reply(&transfer_id, "peer_offline", "等待接收确认失败");
         }
     };
     let accepted = accept.first() == Some(&op::ACCEPT) && accept.get(1) == Some(&1);
     if !accepted {
         let reason_code = accept.get(2).copied().unwrap_or(reason::INTERNAL);
+        log::warn!(
+            "文件通道: 对端拒绝接收 peer={target} xid={xid} 首字节={:?} 原因码={reason_code}",
+            accept.first()
+        );
         cleanup_outbound(inner, xid);
         return failed_reply(&transfer_id, reason::code(reason_code), "对端拒绝接收");
     }
+    log::info!("文件通道: 对端已接受 peer={target} xid={xid} total={total}");
 
     emit(
         handle,
