@@ -1,4 +1,4 @@
-//! FFI 工具接口语义测试（feature_id / 去重判定 / 内容去重 / FTP 凭据 / 密码 / nrc_dedup）
+//! FFI 工具接口语义测试（feature_id / 去重判定 / 内容去重 / 密码 / nrc_dedup）
 //! 目的：保证 PC 与 Android 两个平台端共享的工具接口契约不变
 //! 说明：nrc_enqueue_message 依赖 crate 内 pub(crate) 队列构造，集成测试不可达，
 //!       其语义由 src/ffi/sender_queue.rs 的 crate 内单元测试覆盖。
@@ -345,39 +345,7 @@ fn test_should_deduplicate_empty_both_returns_1() {
     unsafe { free_cstr(e) };
 }
 
-// ==================== FTP 凭据 / 密码 ====================
-
-#[test]
-fn test_derive_ftp_credentials_structure() {
-    let secret = cstr("dGVzdHNlY3JldA==");
-    let result = unsafe { ffi::utils::nrc_derive_ftp_credentials(secret) };
-    let v: serde_json::Value = serde_json::from_str(&unsafe { read_cstr(result) }).unwrap();
-    let username = v["username"].as_str().unwrap();
-    let password = v["password"].as_str().unwrap();
-    assert!(username.starts_with("ftp_"));
-    assert!(!password.is_empty());
-    // 确定性：相同密钥 → 相同凭据
-    let r2 = unsafe { ffi::utils::nrc_derive_ftp_credentials(secret) };
-    assert_eq!(unsafe { read_cstr(result) }, unsafe { read_cstr(r2) });
-    unsafe {
-        free_str(result);
-        free_str(r2);
-        free_cstr(secret);
-    }
-}
-
-#[test]
-fn test_derive_ftp_credentials_invalid_secret_returns_empty() {
-    let secret = cstr("!!!not-base64!!!");
-    let result = unsafe { ffi::utils::nrc_derive_ftp_credentials(secret) };
-    let v: serde_json::Value = serde_json::from_str(&unsafe { read_cstr(result) }).unwrap();
-    assert_eq!(v["username"], "");
-    assert_eq!(v["password"], "");
-    unsafe {
-        free_str(result);
-        free_cstr(secret);
-    }
-}
+// ==================== 密码 ====================
 
 #[test]
 fn test_derive_password_hash_deterministic() {

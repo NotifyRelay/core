@@ -189,6 +189,9 @@ impl Core {
         offline_check_interval_ms: u64,
         reconnect_interval_secs: u64,
         reconnect_max_retries: u32,
+        download_dir: String,
+        cache_dir: String,
+        total_memory_bytes: u64,
     ) -> u64 {
         crate::service::start_core(
             self.ctx_ptr() as usize,
@@ -203,6 +206,9 @@ impl Core {
                 offline_check_interval_ms,
                 reconnect_interval_secs,
                 reconnect_max_retries,
+                download_dir: &download_dir,
+                cache_dir: &cache_dir,
+                total_memory_bytes,
             },
         )
     }

@@ -11,6 +11,7 @@ pub mod device_registry;
 pub mod diff;
 pub mod discovery;
 pub mod ffi;
+pub mod file_transfer;
 mod filter;
 pub mod handle;
 mod heartbeat;
@@ -59,6 +60,8 @@ pub struct CoreContext {
     /// 去重状态：独立锁持有，查重不参与上下文锁竞争
     pub dedup: Arc<Mutex<dedup::DedupState>>,
     pub clipboard: clipboard::ClipboardState,
+    /// 文件通道：出站/入站传输登记、下载目录与内存预算
+    pub file_transfer: file_transfer::FileTransferState,
     pub app_sync: app_sync::AppSyncState,
     pub filter: filter::FilterState,
     /// 锁屏延迟复刻的占位队列（远端入站登记、本机入队取消）
@@ -201,6 +204,7 @@ impl CoreContext {
             quic: None,
             dedup: Arc::new(Mutex::new(dedup::DedupState::new())),
             clipboard: clipboard::ClipboardState::new(),
+            file_transfer: file_transfer::FileTransferState::new(),
             app_sync: app_sync::AppSyncState::new(),
             filter: filter::FilterState::new(),
             placeholders: placeholder_queue::PlaceholderQueue::new(),

@@ -52,12 +52,6 @@ pub fn find_similar_candidate(
         .collect();
     crate::utils::find_similar_candidate(&new_app_name, &new_title, &new_text, &triples)
 }
-/// 由共享密钥派生 FTP 凭据。
-#[uniffi::export]
-pub fn derive_ftp_credentials(shared_secret_b64: String) -> String {
-    crate::utils::derive_ftp_credentials(&shared_secret_b64)
-}
-
 /// 计算密码哈希。
 #[uniffi::export]
 pub fn derive_password_hash(password: String) -> String {

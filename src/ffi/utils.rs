@@ -96,16 +96,6 @@ pub unsafe extern "C" fn nrc_should_deduplicate(
 }
 
 /// # Safety
-/// `shared_secret_b64` 须为空或有效 C 字符串。
-#[no_mangle]
-pub unsafe extern "C" fn nrc_derive_ftp_credentials(
-    shared_secret_b64: *const c_char,
-) -> *mut c_char {
-    let secret = unsafe { from_cstr(shared_secret_b64) };
-    to_cstr(&crate::utils::derive_ftp_credentials(secret))
-}
-
-/// # Safety
 /// `password` 须为空或有效 C 字符串。
 #[no_mangle]
 pub unsafe extern "C" fn nrc_derive_password_hash(password: *const c_char) -> *mut c_char {

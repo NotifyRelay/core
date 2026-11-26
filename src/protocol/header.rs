@@ -16,7 +16,8 @@ impl MessageType {
     pub const MEDIA_SESSION: u8 = 51;
     pub const MEDIA_SESSION_CONTROL: u8 = 52;
     pub const FEATURE_STATUS: u8 = 66;
-    pub const FTP: u8 = 200;
+    /// 文件通道：载荷为二进制帧（编解码见 file_transfer 模块）。
+    pub const FILE: u8 = 200;
     pub const PAIRING_INIT: u8 = 240;
     pub const PAIRING_RESP: u8 = 241;
     pub const ACCEPT: u8 = 244;
@@ -82,7 +83,7 @@ impl FeatureFlag {
     pub const PACKAGE_INFO: &'static str = "PACKAGE_INFO";
     pub const APP_LIST: &'static str = "APP_LIST";
     pub const MEDIA_CONTROL: &'static str = "MEDIA_CONTROL";
-    pub const FTP: &'static str = "FTP";
+    pub const FILE_TRANSFER: &'static str = "FILE_TRANSFER";
     pub const APP_LAUNCH: &'static str = "APP_LAUNCH";
 
     /// 当前 core 支持的完整功能列表
@@ -95,7 +96,7 @@ impl FeatureFlag {
             Self::PACKAGE_INFO,
             Self::APP_LIST,
             Self::MEDIA_CONTROL,
-            Self::FTP,
+            Self::FILE_TRANSFER,
             Self::APP_LAUNCH,
         ]
     }

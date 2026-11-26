@@ -172,38 +172,6 @@ pub fn find_similar_candidate(
         .unwrap_or(-1)
 }
 
-/// 由共享密钥派生 FTP 凭据，返回 `{"username":..,"password":..}` JSON。
-pub fn derive_ftp_credentials(shared_secret_b64: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let secret_bytes = match base64::engine::general_purpose::STANDARD.decode(shared_secret_b64) {
-        Ok(b) => b,
-        Err(_) => return r#"{"username":"","password":""}"#.to_string(),
-    };
-    let derived = Sha256::digest(&secret_bytes);
-    let username_bytes = &derived[..8];
-    let username = base64::engine::general_purpose::STANDARD
-        .encode(username_bytes)
-        .replace('+', "-")
-        .replace('/', "_")
-        .replace('=', "");
-    let username: String = username
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
-    let username = format!("ftp_{}", &username[..username.len().min(16)]);
-    let password_bytes = &derived[..32];
-    let password = base64::engine::general_purpose::STANDARD
-        .encode(password_bytes)
-        .replace('+', "-")
-        .replace('/', "_")
-        .replace('=', "");
-    let password: String = password
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
-    serde_json::json!({"username": username, "password": password}).to_string()
-}
-
 /// 密码哈希（MD5 的 base64）。
 pub fn derive_password_hash(password: &str) -> String {
     let hash = md5::compute(password.as_bytes());
@@ -366,14 +334,6 @@ mod tests {
             "张三",
             "在吗？我刚看到你的消息"
         ));
-    }
-
-    #[test]
-    fn test_derive_ftp_credentials() {
-        let s = derive_ftp_credentials("dGVzdHNlY3JldA==");
-        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
-        assert!(v["username"].as_str().unwrap().starts_with("ftp_"));
-        assert!(!v["password"].as_str().unwrap().is_empty());
     }
 
     #[test]

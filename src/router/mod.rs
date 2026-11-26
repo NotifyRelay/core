@@ -15,6 +15,9 @@ pub type OnPairing = Arc<dyn Fn(&str, &str, &str, i32, &str) + Send + Sync>;
 /// 入站数据报文；`message_type` 如 "NOTIFICATION" / "MEDIAPLAY" / "ICON_REQUEST"。
 pub type OnData = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 
+/// 文件通道事件；参数：`(device_uuid, event, data_json)`。
+pub type OnFileEvent = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
 /// 状态查询（心跳线程锁外调用）。
 ///
 /// 返回 0=该会话在平台不存在（引擎应移除会话）、1=存在且无变更、2=存在且有变更。
@@ -38,6 +41,7 @@ pub type OnDeviceDiscovered = Arc<dyn Fn(&str, &str, u16, i32, &str, &str) + Sen
 pub struct Router {
     pub on_pairing: Option<OnPairing>,
     pub on_data: Option<OnData>,
+    pub on_file_event: Option<OnFileEvent>,
     pub on_state_query: Option<OnStateQuery>,
 
     pub on_device_discovered: Option<OnDeviceDiscovered>,
@@ -52,6 +56,7 @@ impl Router {
         Self {
             on_pairing: None,
             on_data: None,
+            on_file_event: None,
             on_state_query: None,
             on_device_discovered: None,
             on_device_timeout: None,

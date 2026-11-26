@@ -80,6 +80,10 @@ pub unsafe extern "C" fn nrc_start_core(
             offline_check_interval_ms,
             reconnect_interval_secs,
             reconnect_max_retries,
+            // C ABI 已废弃：文件通道目录与内存预算只经 UniFFI 的 start_core 注入
+            download_dir: "",
+            cache_dir: "",
+            total_memory_bytes: 0,
         },
     )
 }

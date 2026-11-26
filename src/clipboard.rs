@@ -118,12 +118,17 @@ pub fn on_changed(
         return skipped("同步过于频繁");
     }
 
-    // 大图片走文件传输通道（仅 image 类型判定阈值）
-    if ctype == "image" && decoded_len(&ccontent) > LARGE_CONTENT_THRESHOLD {
+    // 超过阈值的内容改走文件通道：图片按解码后字节估算，文本按 UTF-8 字节数
+    let oversize = match ctype.as_str() {
+        "image" => decoded_len(&ccontent) > LARGE_CONTENT_THRESHOLD,
+        "text" => ccontent.len() > LARGE_CONTENT_THRESHOLD,
+        _ => false,
+    };
+    if oversize {
         state.last_content = ccontent;
-        state.last_type = ctype;
+        state.last_type = ctype.clone();
         state.last_sync_time = now;
-        return r#"{"action":"file_transfer"}"#.to_string();
+        return serde_json::json!({ "action": "file_transfer", "kind": ctype }).to_string();
     }
 
     let payload = build_data_clipboard_json(&ctype, &ccontent, now);
@@ -440,7 +445,18 @@ mod tests {
         let targets = vec!["dev1".to_string()];
         let big = "A".repeat(LARGE_CONTENT_THRESHOLD * 4 / 3 + 100);
         let result = on_changed(&mut state, &q, &targets, "image/png", &big, 1000, false);
-        assert_eq!(result, r#"{"action":"file_transfer"}"#);
+        assert_eq!(result, r#"{"action":"file_transfer","kind":"image"}"#);
+        assert_eq!(q.pending_count(), 0);
+    }
+
+    #[test]
+    fn test_on_changed_large_text_returns_file_transfer() {
+        let mut state = ClipboardState::new();
+        let q = queue();
+        let targets = vec!["dev1".to_string()];
+        let big = "A".repeat(LARGE_CONTENT_THRESHOLD + 1);
+        let result = on_changed(&mut state, &q, &targets, "text/plain", &big, 1000, false);
+        assert_eq!(result, r#"{"action":"file_transfer","kind":"text"}"#);
         assert_eq!(q.pending_count(), 0);
     }
 

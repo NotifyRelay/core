@@ -896,6 +896,10 @@ pub(crate) fn process_header_frame(
         log::warn!("处理消息: 未知 header={}", header);
         return -1;
     }
+    // 文件通道走二进制帧：不经过 UTF-8 解码与平台报文分发
+    if msg_type == MessageType::FILE {
+        return crate::file_transfer::handle_frame(ctx, session_uuid.unwrap_or(""), payload);
+    }
     // QUIC 已由 TLS 1.3 提供机密性与完整性，业务载荷无需再做 AES-GCM 解密，
     // 直接进入明文分发，与旧 TCP 路径解密后的处理完全一致。
     let uuid = session_uuid.unwrap_or("");
@@ -1029,7 +1033,6 @@ fn dispatch_plaintext(
         MessageType::SYNC_SEARCH_APP => "APP_LIST_REQUEST",
         MessageType::SYNC_SEARCH_APP_RESPONSE => "APP_LIST_RESPONSE",
         MessageType::MEDIA_SESSION_CONTROL => "MEDIA_CONTROL",
-        MessageType::FTP => "FTP",
         MessageType::CLIPBOARD => "CLIPBOARD",
         MessageType::DEVICE_STATUS => "STATUS",
         MessageType::RELAY_APPLICATION => "APP_LAUNCH",
@@ -1075,10 +1078,6 @@ fn dispatch_plaintext(
                 .and_then(|v| serde_json::to_string(&v).ok())
                 .unwrap_or(plaintext.to_string())
         }
-        MessageType::FTP => serde_json::from_str::<crate::models::FtpMessage>(plaintext)
-            .ok()
-            .and_then(|v| serde_json::to_string(&v).ok())
-            .unwrap_or(plaintext.to_string()),
         MessageType::CLIPBOARD => serde_json::from_str::<crate::models::ClipboardData>(plaintext)
             .ok()
             .and_then(|v| serde_json::to_string(&v).ok())

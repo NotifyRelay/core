@@ -154,22 +154,6 @@ pub struct AppInfo {
     pub app_name: String,
 }
 
-// ==================== DATA_FTP ====================
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FtpMessage {
-    pub action: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub username: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub password: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ip_address: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
-}
-
 // ==================== DATA_STATUS ====================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

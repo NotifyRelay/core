@@ -186,6 +186,25 @@ fn test_on_changed_large_image_returns_file_transfer() {
         0,
     );
     assert_eq!(r["action"], "file_transfer");
+    assert_eq!(r["kind"], "image");
+}
+
+#[test]
+fn test_on_changed_large_text_returns_file_transfer() {
+    let ctx = create_ctx();
+    let queue_handle = make_queue_handle();
+    let big = "A".repeat(2 * 1024 * 1024 + 1);
+    let r = on_changed(
+        &ctx,
+        queue_handle,
+        r#"["dev-1"]"#,
+        "text/plain",
+        &big,
+        1000,
+        0,
+    );
+    assert_eq!(r["action"], "file_transfer");
+    assert_eq!(r["kind"], "text");
 }
 
 #[test]

@@ -15,8 +15,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use quinn::{ClientConfig, Connection, Endpoint, ServerConfig};
+use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::runtime::Handle;
 use tokio::runtime::Runtime;
 
 use crate::crypto::cert::DerivedCert;
@@ -26,6 +27,9 @@ pub const ALPN: &[u8] = b"notifyrelay/1";
 
 /// 单帧最大载荷（与旧 `binary_codec` 的 16MB 上限对齐）。
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+/// 文件通道单帧读取块大小（增量解析的读粒度）。
+const FRAME_READ_CHUNK: usize = 128 * 1024;
 
 /// 单条 QUIC 流最大读取字节数（一条流承载一个或多个完整帧）。
 const MAX_STREAM_LEN: usize = 32 * 1024 * 1024;
@@ -93,6 +97,11 @@ pub struct QuicTransport {
     on_conn_cb: Mutex<Option<Arc<OnConnFn>>>,
     /// 收到完整应用层帧的回调（由 start_server 写入，出站连接复用）。
     on_frame_cb: Mutex<Option<Arc<OnFrameFn>>>,
+    /// 文件通道入站流：uuid → 该流的写侧。
+    ///
+    /// 入站帧由 [conn_reader_loop] 增量派发，写侧必须交给文件通道才能回 FETCH/ACCEPT，
+    /// 因此按对端登记一条（单目标传输，同一时刻最多一笔）。
+    file_writers: Arc<Mutex<HashMap<String, FileWriter>>>,
 }
 
 /// 新连接回调：入参与 start_server 的 on_conn 一致。
@@ -131,7 +140,14 @@ impl QuicTransport {
             dispatch_pool: Arc::new(Mutex::new(None)),
             on_conn_cb: Mutex::new(None),
             on_frame_cb: Mutex::new(None),
+            file_writers: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// 取并移除指定设备的入站流写侧（文件通道每笔传输只消费一次）。
+    pub fn take_file_writer(&self, uuid: &str) -> Option<FileWriter> {
+        let mut map = self.file_writers.lock().ok()?;
+        map.remove(uuid)
     }
 
     /// 当前监听端口（未启动为 0）。
@@ -198,6 +214,8 @@ impl QuicTransport {
         let on_conn = Arc::new(on_conn);
         let on_frame = Arc::new(on_frame);
         let dispatch_pool = self.dispatch_pool();
+        let file_writers = self.file_writers.clone();
+        let self_handle = self.rt.handle().clone();
         // 出站连接同样需要回调：主动拨号建立的连接也要启动流读取循环，
         // 否则拨号方永远收不到对端回发的消息。
         *self.on_conn_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(on_conn.clone());
@@ -208,6 +226,8 @@ impl QuicTransport {
                 let on_conn = on_conn.clone();
                 let on_frame = on_frame.clone();
                 let dispatch_pool = dispatch_pool.clone();
+                let file_writers = file_writers.clone();
+                let self_handle = self_handle.clone();
                 tokio::spawn(async move {
                     let Ok(conn) = incoming.await else {
                         log::warn!("QUIC 入站握手失败");
@@ -248,8 +268,17 @@ impl QuicTransport {
                     }
 
                     // 启动流读取循环（入站与出站连接共用同一实现）
-                    conn_reader_loop(conn, resolved_uuid, conns, on_conn, on_frame, dispatch_pool)
-                        .await;
+                    conn_reader_loop(
+                        conn,
+                        resolved_uuid,
+                        conns,
+                        on_conn,
+                        on_frame,
+                        dispatch_pool,
+                        file_writers,
+                        self_handle,
+                    )
+                    .await;
                 });
             }
         });
@@ -376,6 +405,8 @@ impl QuicTransport {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let dispatch_pool = self.dispatch_pool();
+        let file_writers = self.file_writers.clone();
+        let self_handle = self.rt.handle().clone();
         if let (Some(on_conn), Some(on_frame)) = (on_conn, on_frame) {
             self.rt.spawn(async move {
                 conn_reader_loop(
@@ -385,6 +416,8 @@ impl QuicTransport {
                     on_conn,
                     on_frame,
                     dispatch_pool,
+                    file_writers,
+                    self_handle,
                 )
                 .await;
             });
@@ -489,6 +522,36 @@ impl QuicTransport {
             }
         })
     }
+    /// 打开一条长生命周期的双向流，供文件通道整笔传输复用。
+    ///
+    /// 与 [Self::send] 的差异：此处不 finish，两个方向分别由
+    /// [TransferStream::write_frame] 与 [TransferStream::read_frame] 持续使用，
+    /// 直到传输结束或超时才关闭。
+    pub fn open_transfer_stream(&self, uuid: &str) -> Result<Arc<TransferStream>, QuicError> {
+        let conn = {
+            let map = self.conns.lock().map_err(|_| QuicError::NotReady)?;
+            map.get(uuid)
+                .cloned()
+                .ok_or_else(|| QuicError::NotConnected(uuid.to_string()))?
+        };
+        if conn.close_reason().is_some() {
+            return Err(QuicError::NotConnected(uuid.to_string()));
+        }
+        let (send, recv) = self.rt.block_on(async {
+            match tokio::time::timeout(SEND_TIMEOUT, conn.open_bi()).await {
+                Ok(r) => r.map_err(|e| QuicError::Io(format!("打开双向流失败: {e}"))),
+                Err(_) => Err(QuicError::Io("打开双向流超时".to_string())),
+            }
+        })?;
+        Ok(Arc::new(TransferStream {
+            handle: self.rt.handle().clone(),
+            send: Arc::new(tokio::sync::Mutex::new(send)),
+            recv: Arc::new(tokio::sync::Mutex::new(recv)),
+            buf: Arc::new(tokio::sync::Mutex::new(Vec::with_capacity(
+                FRAME_READ_CHUNK,
+            ))),
+        }))
+    }
 
     /// 请求-响应：打开一条双向流，写入帧后等待对端在同一流上回复一帧。
     ///
@@ -551,6 +614,156 @@ impl Drop for QuicTransport {
     }
 }
 
+/// 一条长生命周期双向流：文件通道整笔传输复用同一条流。
+///
+/// 两个方向各自加锁：写侧由本端按需写入 `CHUNK` / `COMPLETE`，
+/// 读侧由本端按需读取对端的 `FETCH` / `CANCEL`。
+/// 所有阻塞都在 `tokio` 运行时上完成，调用方线程不持上下文锁。
+pub struct TransferStream {
+    handle: Handle,
+    send: Arc<tokio::sync::Mutex<SendStream>>,
+    recv: Arc<tokio::sync::Mutex<RecvStream>>,
+    /// 读侧累积缓冲：一次 read_chunk 可能只覆盖半个帧
+    buf: Arc<tokio::sync::Mutex<Vec<u8>>>,
+}
+
+/// 入站流的写侧：接收方在 `conn_reader_loop` 之外仍需回帧，故与读侧分离持有。
+#[derive(Clone)]
+pub struct FileWriter {
+    handle: Handle,
+    send: Arc<tokio::sync::Mutex<SendStream>>,
+}
+
+impl FileWriter {
+    /// 写入一帧。
+    pub fn write_frame(&self, header: &str, payload: &[u8]) -> Result<(), QuicError> {
+        let frame = encode_frame(header, payload)?;
+        let send = self.send.clone();
+        self.handle.block_on(async move {
+            let mut guard = send.lock().await;
+            match tokio::time::timeout(SEND_TIMEOUT, guard.write_all(&frame)).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(QuicError::Io(format!("写入传输流失败: {e}"))),
+                Err(_) => Err(QuicError::Io("写入传输流超时".to_string())),
+            }
+        })
+    }
+
+    /// 关闭发送侧。
+    pub fn finish(&self) {
+        let send = self.send.clone();
+        let _ = self
+            .handle
+            .block_on(async move { send.lock().await.finish() });
+    }
+}
+
+impl TransferStream {
+    /// 取本流的写侧副本。
+    pub fn writer(&self) -> FileWriter {
+        FileWriter {
+            handle: self.handle.clone(),
+            send: self.send.clone(),
+        }
+    }
+
+    /// 写入一帧（`[u16 header_len][header][u32 payload_len][payload]`）。
+    pub fn write_frame(&self, header: &str, payload: &[u8]) -> Result<(), QuicError> {
+        let frame = encode_frame(header, payload)?;
+        let send = self.send.clone();
+        self.handle.block_on(async move {
+            let mut guard = send.lock().await;
+            match tokio::time::timeout(SEND_TIMEOUT, guard.write_all(&frame)).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(QuicError::Io(format!("写入传输流失败: {e}"))),
+                Err(_) => Err(QuicError::Io("写入传输流超时".to_string())),
+            }
+        })
+    }
+
+    /// 读取一帧；超时或对端关闭返回 `Ok(None)`。
+    pub fn read_frame(&self, timeout: Duration) -> Result<Option<(String, Vec<u8>)>, QuicError> {
+        if let Some(frame) = self.take_buffered()? {
+            return Ok(Some(frame));
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let leftover = deadline.saturating_duration_since(std::time::Instant::now());
+            if leftover.is_zero() {
+                return Ok(None);
+            }
+            let recv = self.recv.clone();
+            let buf = self.buf.clone();
+            let read = self.handle.block_on(async move {
+                let mut guard = recv.lock().await;
+                let chunk =
+                    match tokio::time::timeout(leftover, guard.read_chunk(FRAME_READ_CHUNK, true))
+                        .await
+                    {
+                        Ok(Ok(Some(chunk))) => Some(chunk.bytes.to_vec()),
+                        Ok(Ok(None)) => None,
+                        Ok(Err(e)) => {
+                            return Err(QuicError::Io(format!("读取传输流失败: {e}")));
+                        }
+                        Err(_) => return Ok(None),
+                    };
+                let mut buffered = buf.lock().await;
+                match chunk {
+                    Some(bytes) => {
+                        buffered.extend_from_slice(&bytes);
+                        match decode_frame(&buffered)? {
+                            Some((header, payload, used)) => {
+                                buffered.drain(..used);
+                                Ok(Some((header, payload)))
+                            }
+                            None => Ok(None),
+                        }
+                    }
+                    None => Ok(None),
+                }
+            })?;
+            if read.is_some() {
+                return Ok(read);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// 关闭本端发送侧（不再写帧）。
+    pub fn finish(&self) {
+        let send = self.send.clone();
+        let _ = self.handle.block_on(async move {
+            let mut guard = send.lock().await;
+            guard.finish()
+        });
+    }
+
+    /// 中止本端发送侧（对端读到 RESET_STREAM）。
+    pub fn reset(&self) {
+        let send = self.send.clone();
+        let _ = self.handle.block_on(async move {
+            let mut guard = send.lock().await;
+            guard.reset(0u32.into())
+        });
+    }
+
+    fn take_buffered(&self) -> Result<Option<(String, Vec<u8>)>, QuicError> {
+        let buf = self.buf.clone();
+        self.handle.block_on(async move {
+            let mut guard = buf.lock().await;
+            match decode_frame(&guard)? {
+                Some((header, payload, used)) => {
+                    guard.drain(..used);
+                    Ok(Some((header, payload)))
+                }
+                None => Ok(None),
+            }
+        })
+    }
+}
+
 /// 连接级流读取循环：持续接受对端打开的流并解码应用层帧。
 ///
 /// 入站连接与出站连接共用本实现。QUIC 连接是双向的，
@@ -559,6 +772,7 @@ impl Drop for QuicTransport {
 ///
 /// 每条流独立并发处理：发送侧每条消息新开一条流，
 /// 若串行 await 读取，一条流卡住会让后续消息全部堆积在 QUIC 接收队列里。
+#[allow(clippy::too_many_arguments)]
 async fn conn_reader_loop<F, G>(
     conn: Connection,
     resolved_uuid: Option<String>,
@@ -566,6 +780,8 @@ async fn conn_reader_loop<F, G>(
     on_conn: Arc<F>,
     on_frame: Arc<G>,
     dispatch_pool: threadpool::ThreadPool,
+    file_writers: Arc<Mutex<HashMap<String, FileWriter>>>,
+    runtime_handle: Handle,
 ) where
     F: Fn(String, String) + Send + Sync + 'static + ?Sized,
     G: Fn(String, String, Vec<u8>) + Send + Sync + 'static + ?Sized,
@@ -573,46 +789,85 @@ async fn conn_reader_loop<F, G>(
     let peer = conn.remote_address().to_string();
     loop {
         match conn.accept_bi().await {
-            Ok((_send, mut recv)) => {
+            Ok((send, mut recv)) => {
+                let writer = FileWriter {
+                    handle: runtime_handle.clone(),
+                    send: Arc::new(tokio::sync::Mutex::new(send)),
+                };
                 let mut resolved = resolved_uuid.clone();
                 let conns = conns.clone();
                 let on_conn = on_conn.clone();
                 let on_frame = on_frame.clone();
                 let dispatch_pool = dispatch_pool.clone();
+                let file_writers = file_writers.clone();
+                let writer = writer.clone();
                 let peer = peer.clone();
                 let conn = conn.clone();
                 tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    if let Ok(data) = recv.read_to_end(MAX_STREAM_LEN).await {
-                        buf.extend_from_slice(&data);
-                    }
+                    // 增量解析：每读到一块就派发已完整的帧。
+                    // 单帧流（绝大多数报文）行为不变；文件通道的长生命周期流
+                    // 因此可以在对端 finish 之前逐帧派发。
+                    let mut buf: Vec<u8> = Vec::with_capacity(FRAME_READ_CHUNK);
                     let mut offset = 0usize;
-                    while let Ok(Some((header, payload, used))) = decode_frame(&buf[offset..]) {
-                        offset += used;
-                        // 首帧尚未解析出身份时，尝试从载荷中提取并对齐
-                        if resolved.is_none() {
-                            if let Some(uuid) = uuid_from_payload(&header, &payload) {
-                                if let Ok(mut map) = conns.lock() {
-                                    map.insert(uuid.clone(), conn.clone());
-                                }
-                                log::info!("QUIC 入站身份已确认: uuid={}, peer={}", uuid, peer);
-                                on_conn(uuid.clone(), peer.clone());
-                                resolved = Some(uuid);
+                    loop {
+                        let mut finished = false;
+                        match recv.read_chunk(FRAME_READ_CHUNK, true).await {
+                            Ok(Some(chunk)) => buf.extend_from_slice(&chunk.bytes),
+                            // 对端关闭发送侧：派发缓冲里剩余的完整帧后结束
+                            Ok(None) => finished = true,
+                            Err(e) => {
+                                log::debug!("QUIC 流读取结束: {}", e);
+                                finished = true;
                             }
                         }
-                        if let Some(uuid) = resolved.as_ref() {
-                            // 关键：on_frame 的下游可能同步调用 send()，
-                            // 而 send() 内部走 block_on。若在 tokio 工作线程上直接执行，
-                            // 会触发 "Cannot start a runtime from within a runtime" 而 panic。
-                            // 故投递到固定分发池（不能每帧新建线程，会耗尽线程资源）。
-                            let on_frame = on_frame.clone();
-                            let uuid = uuid.clone();
-                            let pool = dispatch_pool.clone();
-                            pool.execute(move || {
-                                on_frame(uuid, header, payload);
-                            });
-                        } else {
-                            log::warn!("QUIC 入站帧无法确定设备身份, 已丢弃: header={}", header);
+                        while let Ok(Some((header, payload, used))) = decode_frame(&buf[offset..]) {
+                            offset += used;
+                            // 首帧尚未解析出身份时，尝试从载荷中提取并对齐
+                            if resolved.is_none() {
+                                if let Some(uuid) = uuid_from_payload(&header, &payload) {
+                                    if let Ok(mut map) = conns.lock() {
+                                        map.insert(uuid.clone(), conn.clone());
+                                    }
+                                    log::info!("QUIC 入站身份已确认: uuid={}, peer={}", uuid, peer);
+                                    on_conn(uuid.clone(), peer.clone());
+                                    resolved = Some(uuid);
+                                }
+                            }
+                            if let Some(uuid) = resolved.as_ref() {
+                                // 文件通道需要写侧才能回 FETCH/ACCEPT：按对端登记这条流的写侧
+                                if header == crate::file_transfer::WIRE_HEADER {
+                                    if let Ok(mut map) = file_writers.lock() {
+                                        map.insert(uuid.clone(), writer.clone());
+                                    }
+                                }
+                                // 关键：on_frame 的下游可能同步调用 send()，
+                                // 而 send() 内部走 block_on。若在 tokio 工作线程上直接执行，
+                                // 会触发 "Cannot start a runtime from within a runtime" 而 panic。
+                                // 故投递到固定分发池（不能每帧新建线程，会耗尽线程资源）。
+                                let on_frame = on_frame.clone();
+                                let uuid = uuid.clone();
+                                let pool = dispatch_pool.clone();
+                                pool.execute(move || {
+                                    on_frame(uuid, header, payload);
+                                });
+                            } else {
+                                log::warn!(
+                                    "QUIC 入站帧无法确定设备身份, 已丢弃: header={}",
+                                    header
+                                );
+                            }
+                        }
+                        // 已派发的字节对后续帧无用：整段消费完后清空缓冲，避免长流无限增长
+                        if offset > 0 {
+                            buf.drain(..offset);
+                            offset = 0;
+                            if buf.len() > MAX_STREAM_LEN {
+                                log::warn!("QUIC 入站流缓冲超限，停止读取: {}", buf.len());
+                                break;
+                            }
+                        }
+                        if finished {
+                            break;
                         }
                     }
                 });

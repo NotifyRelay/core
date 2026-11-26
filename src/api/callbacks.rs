@@ -27,6 +27,11 @@ pub trait CoreCallbacks: Send + Sync {
     /// 入站数据报文；`message_type` 如 "NOTIFICATION" / "MEDIAPLAY" / "ICON_REQUEST"。
     fn on_data(&self, device_uuid: String, message_type: String, plaintext: String);
 
+    /// 文件通道事件；`event` 取值为
+    /// "offer_received" / "accepted" / "progress" / "completed" / "failed" / "canceled"，
+    /// `data` 为含 xid、transferId、kind、peer、fileName、done、total、path、errorCode 的 JSON。
+    fn on_file_event(&self, device_uuid: String, event: String, data: String);
+
     /// 状态查询（心跳线程锁外调用）。
     ///
     /// 返回 0=该会话在平台不存在（引擎应移除会话）、1=存在且无变更、2=存在且有变更。
@@ -112,6 +117,12 @@ impl Core {
                 }
             },
         ));
+        guard.router.on_file_event =
+            Some(Arc::new(|device_uuid: &str, event: &str, data: &str| {
+                if let Some(cb) = callbacks() {
+                    cb.on_file_event(device_uuid.to_string(), event.to_string(), data.to_string());
+                }
+            }));
         guard.router.on_state_query = Some(Arc::new(
             |device_uuid: &str, feature_id: &str, is_media: bool| -> i32 {
                 match callbacks() {

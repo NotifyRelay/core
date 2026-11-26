@@ -39,6 +39,12 @@ pub struct StartCoreParams<'a> {
     pub offline_check_interval_ms: u64,
     pub reconnect_interval_secs: u64,
     pub reconnect_max_retries: u32,
+    /// 文件通道接收落盘目录（为空表示未提供，入站 OFFER 会被拒绝）
+    pub download_dir: &'a str,
+    /// 文件通道临时目录（归档产物）
+    pub cache_dir: &'a str,
+    /// 设备总内存（字节；0 表示未知，按 2 GiB 回落）
+    pub total_memory_bytes: u64,
 }
 
 /// 一次完成 TCP、心跳调度、离线检测、发送队列、已知设备扫描与重连状态机的启动。
@@ -102,6 +108,19 @@ pub fn start_core(ctx_ptr: usize, params: StartCoreParams<'_>) -> u64 {
         return 0;
     }
     crate::sender_queue::start_worker_for(ctx_ptr, queue_handle);
+
+    // 文件通道：目录与内存预算在此一次性注入，平台不另设启用入口
+    {
+        let ctx = unsafe { &*(ctx_ptr as *const crate::SafeContext) };
+        if let Ok(guard) = ctx.lock() {
+            crate::file_transfer::init(
+                &guard.file_transfer,
+                params.download_dir,
+                params.cache_dir,
+                params.total_memory_bytes,
+            );
+        }
+    }
 
     // 已知设备扫描
     crate::discovery::start_known_device_scanner_for(ctx_ptr);

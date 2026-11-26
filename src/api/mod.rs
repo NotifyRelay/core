@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::SafeContext;
 
 mod callbacks;
+mod file;
 mod media;
 mod notify;
 mod pairing;
