@@ -8,13 +8,13 @@
 
 #![allow(dead_code)]
 
+use notify_relay_core::quic::QuicTransport;
+use notify_relay_core::{ffi, CoreContext, SafeContext};
 use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-
-use notify_relay_core::{ffi, CoreContext, SafeContext};
 
 static CTX_SEQ: AtomicUsize = AtomicUsize::new(0);
 /// 进程内已创建的临时库目录；进程退出时统一清理，避免在 TEMP 下堆积。
@@ -243,4 +243,50 @@ pub fn push_media(
         is_end,
         is_query,
     )
+}
+
+// ==================== QUIC 传输对测试 ====================
+
+/// 一对互连的 QUIC 传输：客户端已连上服务端，服务端把入站帧投递到通道。
+pub struct QuicPair {
+    pub server: QuicTransport,
+    pub client: QuicTransport,
+    pub frames: std::sync::mpsc::Receiver<(String, Vec<u8>)>,
+}
+
+/// 建立一对互连的 QUIC 传输；服务端证书指纹用于客户端校验。
+pub fn quic_pair() -> QuicPair {
+    use notify_relay_core::crypto::{cert, ecdh};
+    use notify_relay_core::quic::QuicTransport;
+
+    let (secret_a, _) = ecdh::generate_keypair();
+    let (secret_b, _) = ecdh::generate_keypair();
+    let cert_a = cert::derive_cert(&secret_a, "device-a").expect("A 证书");
+    let cert_b = cert::derive_cert(&secret_b, "device-b").expect("B 证书");
+    let fp_b = cert_b.fingerprint.clone();
+
+    let server = QuicTransport::new().expect("创建服务端");
+    let (tx, rx) = std::sync::mpsc::channel::<(String, Vec<u8>)>();
+    let port = server
+        .start_server(
+            0,
+            cert_b,
+            |_, _| {},
+            move |_uuid, header, payload| {
+                let _ = tx.send((header, payload));
+            },
+        )
+        .expect("启动服务端");
+
+    let client = QuicTransport::new().expect("创建客户端");
+    client.set_local_cert(cert_a);
+    client
+        .connect("device-b", "127.0.0.1", port, Some(&fp_b))
+        .expect("连接");
+
+    QuicPair {
+        server,
+        client,
+        frames: rx,
+    }
 }

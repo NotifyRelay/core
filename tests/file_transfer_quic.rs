@@ -3,10 +3,11 @@
 //! 数据走真实路径：发送端写流，接收端由 `conn_reader_loop` 增量派发到分发入口；
 //! 接收端取走同一条流的写侧回帧。覆盖「整笔传输复用一条流」与「二进制载荷原样到达」。
 
-use std::sync::mpsc;
+mod common;
+
 use std::time::Duration;
 
-use notify_relay_core::crypto::{cert, ecdh};
+use common::quic_pair;
 use notify_relay_core::file_transfer::{
     encode_accept, encode_chunk, encode_complete, encode_fetch, encode_offer, WIRE_HEADER,
 };
@@ -19,30 +20,10 @@ fn payload(len: usize) -> Vec<u8> {
 
 #[test]
 fn single_stream_transfer_delivers_bytes_exactly() {
-    let (secret_a, _) = ecdh::generate_keypair();
-    let (secret_b, _) = ecdh::generate_keypair();
-    let cert_a = cert::derive_cert(&secret_a, "device-a").expect("A 证书");
-    let cert_b = cert::derive_cert(&secret_b, "device-b").expect("B 证书");
-    let fp_b = cert_b.fingerprint.clone();
-
-    let server = QuicTransport::new().expect("创建服务端");
-    let (tx, rx) = mpsc::channel::<(String, Vec<u8>)>();
-    let port = server
-        .start_server(
-            0,
-            cert_b,
-            |_, _| {},
-            move |_uuid, header, payload| {
-                let _ = tx.send((header, payload));
-            },
-        )
-        .expect("启动服务端");
-
-    let client = QuicTransport::new().expect("创建客户端");
-    client.set_local_cert(cert_a);
-    client
-        .connect("device-b", "127.0.0.1", port, Some(&fp_b))
-        .expect("连接");
+    let pair = quic_pair();
+    let server = &pair.server;
+    let client = &pair.client;
+    let rx = &pair.frames;
 
     let total = 4096usize;
     let source = payload(total);
