@@ -1149,21 +1149,6 @@ pub fn push_state(
     }
 }
 
-/// 解析超级岛入站报文，返回归一结构 JSON 字符串。
-pub fn parse_superisland_inbound_json(device_uuid: &str, pkg: &str, full_json: &str) -> String {
-    parse_superisland_inbound(device_uuid, pkg, full_json).to_string()
-}
-
-/// 解析通知入站报文。
-pub fn parse_notification_inbound_json(full_json: &str) -> String {
-    parse_notification_inbound(full_json).to_string()
-}
-
-/// 解析媒体入站报文。
-pub fn parse_media_inbound_json(full_json: &str) -> String {
-    parse_media_inbound(full_json).to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

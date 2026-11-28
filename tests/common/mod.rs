@@ -1,20 +1,19 @@
-//! FFI 集成测试的共享脚手架。
+//! 集成测试的共享脚手架。
 //!
 //! 每个 `tests/*.rs` 都是独立 crate，共享代码只能以模块形式引入：
-//! 各测试文件写 `mod common;` 后即可使用本模块导出的上下文、C 字符串与队列句柄。
+//! 各测试文件写 `mod common;` 后即可使用本模块导出的上下文、核心实例与队列句柄。
 //!
 //! 临时库目录统一以 `nrctx_` 开头，进程退出时按前缀回收，避免在 TEMP 下堆积。
-//! 读取 FFI 返回字符串的各文件语义不同（有的自行释放、有的交给调用方），故不在此收敛。
 
 #![allow(dead_code)]
 
+use notify_relay_core::api::Core;
 use notify_relay_core::quic::QuicTransport;
-use notify_relay_core::{ffi, CoreContext, SafeContext};
-use std::ffi::CString;
-use std::os::raw::{c_char, c_void};
+use notify_relay_core::{CoreContext, SafeContext};
+use std::os::raw::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 static CTX_SEQ: AtomicUsize = AtomicUsize::new(0);
 /// 进程内已创建的临时库目录；进程退出时统一清理，避免在 TEMP 下堆积。
@@ -63,134 +62,88 @@ pub fn create_ctx_with_prefix(prefix: &str) -> SafeContext {
     create_ctx_configured(prefix, |_| {})
 }
 
-/// 把上下文按 FFI 的裸指针口径交出。
+/// 把上下文按导出层的裸指针口径交出。
 pub fn ctx_ptr(ctx: &SafeContext) -> *mut c_void {
     ctx as *const SafeContext as *mut c_void
 }
 
-/// 把上下文按 FFI 的可写指针口径交出。
-pub fn ctx_mut(ctx: &SafeContext) -> *mut SafeContext {
-    ctx as *const SafeContext as *mut SafeContext
-}
-
-/// 建立 C 字符串；调用方负责用 [free_cstr] 释放。
-pub fn cstr(s: &str) -> *const c_char {
-    CString::new(s).unwrap().into_raw()
-}
-
-/// 释放 [cstr] 建立的 C 字符串。
-///
-/// # Safety
-///
-/// 指针必须来自 [cstr]，且只释放一次。
-pub unsafe fn free_cstr(p: *const c_char) {
-    if !p.is_null() {
-        drop(CString::from_raw(p as *mut c_char));
-    }
+/// 以既有上下文构造导出层实例，不初始化日志桥与后台线程。
+pub fn core_of(ctx: &SafeContext) -> Arc<Core> {
+    Core::attach_context(ctx_ptr(ctx) as usize)
 }
 
 /// 登记一个发送队列句柄，返回其句柄号。
 pub fn make_queue_handle() -> u64 {
     let queue = Box::new(notify_relay_core::sender_queue::SenderQueue::new());
-    ffi::handle::put(Box::into_raw(queue) as *mut c_void)
-}
-/// 读取 FFI 返回的 C 字符串，不释放指针。
-///
-/// # Safety
-///
-/// 指针必须指向合法的、以 NUL 结尾的字符串。
-pub unsafe fn read_cstr(p: *const c_char) -> String {
-    if p.is_null() {
-        return String::new();
-    }
-    std::ffi::CStr::from_ptr(p)
-        .to_str()
-        .unwrap_or("")
-        .to_string()
+    notify_relay_core::handle::put(Box::into_raw(queue) as *mut c_void)
 }
 
-/// 释放核心库分配的 C 字符串。
+/// 把发送队列句柄写入上下文。
 ///
-/// # Safety
-///
-/// 指针必须由核心库分配，且只释放一次。
-pub unsafe fn free_str(p: *mut c_char) {
-    if !p.is_null() {
-        drop(CString::from_raw(p));
-    }
+/// 依赖队列的导出接口从上下文取句柄；未写入时视为核心未启动。
+pub fn install_queue(ctx: &SafeContext, handle: u64) {
+    let mut guard = ctx.lock().expect("取上下文锁");
+    guard.sender_queue = handle;
 }
 
-/// 状态推送入口的 FFI 签名。
-type PushStateFn =
-    unsafe extern "C" fn(*mut c_void, u64, *const c_char, *const c_char, i32, i32) -> i32;
-
-/// 以给定 FFI 入口推送一次全量状态；返回核心库的返回值。
-fn push_state(
-    push: PushStateFn,
-    ctx: &SafeContext,
-    queue_handle: u64,
-    uuid: &str,
-    full_json: &str,
-    is_end: i32,
-    is_query: i32,
-) -> i32 {
-    let u = cstr(uuid);
-    let f = cstr(full_json);
-    let r = unsafe { push(ctx_ptr(ctx), queue_handle, u, f, is_end, is_query) };
-    unsafe {
-        free_cstr(u);
-        free_cstr(f);
-    }
-    r
+/// 建立一套带可用发送队列的临时上下文，返回上下文与队列句柄。
+pub fn create_ctx_with_queue() -> (SafeContext, u64) {
+    let ctx = create_ctx();
+    let handle = make_queue_handle();
+    install_queue(&ctx, handle);
+    (ctx, handle)
 }
 
-/// 推送一次超级岛全量状态；返回核心库的返回值。
+/// 推送一次超级岛全量状态；返回是否已入队。
 pub fn push_superisland(
     ctx: &SafeContext,
     queue_handle: u64,
     uuid: &str,
     full_json: &str,
-    is_end: i32,
-    is_query: i32,
-) -> i32 {
-    push_state(
-        ffi::state_merge::nrc_push_superisland_state,
-        ctx,
-        queue_handle,
-        uuid,
-        full_json,
-        is_end,
-        is_query,
-    )
+    is_end: bool,
+    is_query: bool,
+) -> bool {
+    install_queue(ctx, queue_handle);
+    core_of(ctx)
+        .push_superisland_state(uuid.into(), full_json.into(), is_end, is_query)
+        .unwrap_or(false)
+}
+
+/// 推送一次媒体全量状态；返回是否已入队。
+pub fn push_media(
+    ctx: &SafeContext,
+    queue_handle: u64,
+    uuid: &str,
+    full_json: &str,
+    is_end: bool,
+    is_query: bool,
+) -> bool {
+    install_queue(ctx, queue_handle);
+    core_of(ctx)
+        .push_media_state(uuid.into(), full_json.into(), is_end, is_query)
+        .unwrap_or(false)
 }
 
 /// 登记一台已知设备。
 pub fn add_known(ctx: &SafeContext, uuid: &str, ip: &str) {
-    let u = cstr(uuid);
-    let i = cstr(ip);
-    unsafe {
-        ffi::discovery::nrc_add_known_device(ctx_ptr(ctx), u, i);
-        free_cstr(u);
-        free_cstr(i);
-    }
+    let mut guard = ctx.lock().expect("取上下文锁");
+    notify_relay_core::discovery::add_known_device(&mut guard, uuid, ip);
 }
 
 /// 移除一台已知设备。
 pub fn remove_known(ctx: &SafeContext, uuid: &str) {
-    let u = cstr(uuid);
-    unsafe {
-        ffi::discovery::nrc_remove_known_device(ctx_ptr(ctx), u);
-        free_cstr(u);
-    }
+    let mut guard = ctx.lock().expect("取上下文锁");
+    notify_relay_core::discovery::remove_known_device(&mut guard, uuid);
 }
 
-/// 读取设备列表；返回解析后的 JSON。
+/// 读取设备列表。
 pub fn device_list(ctx: &SafeContext, authed_ms: i64, unauthed_ms: i64) -> serde_json::Value {
-    let r = unsafe { ffi::device_state::nrc_get_device_list(ctx_ptr(ctx), authed_ms, unauthed_ms) };
-    let s = unsafe { read_cstr(r) };
-    unsafe { free_str(r) };
-    serde_json::from_str(&s).unwrap_or_else(|_| panic!("设备列表应为合法 JSON: {}", s))
+    let mut guard = ctx.lock().expect("取上下文锁");
+    let json =
+        notify_relay_core::device_registry::device_list_json(&mut guard, authed_ms, unauthed_ms);
+    serde_json::from_str(&json).unwrap_or_else(|_| panic!("设备列表应为合法 JSON: {}", json))
 }
+
 /// 登记进程退出清理回调；同一回调只登记一次。
 ///
 /// 各测试的临时目录前缀不同，清理逻辑由调用方以 `extern "C" fn` 传入，
@@ -224,27 +177,6 @@ pub fn create_ctx_configured(
     configure(&mut ctx);
     Mutex::new(ctx)
 }
-
-/// 推送一次媒体全量状态；返回核心库的返回值。
-pub fn push_media(
-    ctx: &SafeContext,
-    queue_handle: u64,
-    uuid: &str,
-    full_json: &str,
-    is_end: i32,
-    is_query: i32,
-) -> i32 {
-    push_state(
-        ffi::state_merge::nrc_push_media_state,
-        ctx,
-        queue_handle,
-        uuid,
-        full_json,
-        is_end,
-        is_query,
-    )
-}
-
 // ==================== QUIC 传输对测试 ====================
 
 /// 一对互连的 QUIC 传输：客户端已连上服务端，服务端把入站帧投递到通道。
@@ -257,7 +189,6 @@ pub struct QuicPair {
 /// 建立一对互连的 QUIC 传输；服务端证书指纹用于客户端校验。
 pub fn quic_pair() -> QuicPair {
     use notify_relay_core::crypto::{cert, ecdh};
-    use notify_relay_core::quic::QuicTransport;
 
     let (secret_a, _) = ecdh::generate_keypair();
     let (secret_b, _) = ecdh::generate_keypair();

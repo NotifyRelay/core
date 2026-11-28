@@ -1,10 +1,13 @@
-use std::ffi::CString;
+//! 音频通道回环与重连测试。
+//!
+//! 音频 PCM 回调以 Rust 闭包形式挂在接收端上下文上，测试经进程级容器收集帧。
+
 use std::io::Read;
-use std::os::raw::{c_char, c_void};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use notify_relay_core::{ffi, BroadcastInfo, SafeContext};
+use notify_relay_core::audio_stream::AudioDataCb;
+use notify_relay_core::{BroadcastInfo, SafeContext};
 
 mod common;
 
@@ -20,33 +23,10 @@ fn get_test_port() -> u16 {
     PORT_COUNTER.fetch_add(10, std::sync::atomic::Ordering::SeqCst)
 }
 
-/// 收到的音频帧容器（进程级）：C 回调无 user_data 通道，测试经此静态容器收集。
+/// 收到的音频帧容器（进程级）：测试经此静态容器收集帧。
 static RECEIVED_FRAMES: Mutex<Vec<Vec<i16>>> = Mutex::new(Vec::new());
 
-extern "C" fn recv_callback(
-    _device_uuid: *const c_char,
-    pcm_data: *const u8,
-    pcm_len: i32,
-    _sample_rate: i32,
-    _channels: i32,
-    _user_data: *mut c_void,
-) {
-    if pcm_data.is_null() || pcm_len <= 0 {
-        return;
-    }
-    let data = unsafe { std::slice::from_raw_parts(pcm_data, pcm_len as usize) };
-    let pcm: Vec<i16> = data
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    if let Ok(mut guard) = RECEIVED_FRAMES.lock() {
-        guard.push(pcm);
-    }
-}
-
-/// 每个上下文使用独立临时库，避免写入平台默认路径（%LOCALAPPDATA% / 应用私有目录）。
+/// 每个上下文使用独立临时库，避免写入平台默认路径。
 fn create_context(uuid: &str) -> SafeContext {
     common::create_ctx_configured("nrctx_audio", |ctx| {
         ctx.broadcast_info = Some(BroadcastInfo {
@@ -62,27 +42,38 @@ fn reset_frames() {
     RECEIVED_FRAMES.lock().unwrap().clear();
 }
 
-fn set_temp_key(ctx: &mut SafeContext, remote_uuid: &str) {
-    let temp_key = [0u8; 32];
-    let ctx_ptr = ctx as *mut SafeContext as *mut c_void;
-    let uuid_cstr = CString::new(remote_uuid).unwrap();
-    unsafe {
-        ffi::key_management::nrc_migrate_shared_secret(
-            ctx_ptr,
-            uuid_cstr.as_ptr(),
-            temp_key.as_ptr(),
-            temp_key.len() as u32,
-        );
-    }
+fn set_temp_key(ctx: &SafeContext, remote_uuid: &str) {
+    let core = common::core_of(ctx);
+    assert!(core
+        .migrate_shared_secret(remote_uuid.to_string(), vec![0u8; 32])
+        .unwrap());
 }
 
-fn set_device_ip(ctx: &mut SafeContext, uuid: &str, ip: &str) {
-    let guard = ctx.get_mut().unwrap();
+fn set_device_ip(ctx: &SafeContext, uuid: &str, ip: &str) {
+    let guard = ctx.lock().unwrap();
     guard
         .device_ips
         .lock()
         .unwrap()
         .insert(uuid.to_string(), ip.to_string());
+}
+
+/// 接收端安装 PCM 回调：字节按小端还原为 16 位样本后入容器。
+fn install_receiver(ctx: &SafeContext) {
+    let cb: AudioDataCb = Arc::new(|_uuid: &str, pcm: &[u8], _rate: i32, _channels: i32| {
+        let samples: Vec<i16> = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        if let Ok(mut guard) = RECEIVED_FRAMES.lock() {
+            guard.push(samples);
+        }
+    });
+    let guard = ctx.lock().unwrap();
+    let mut audio = guard.audio.lock().unwrap();
+    audio.on_data = Some(cb);
 }
 
 fn ensure_tcp_listener() {
@@ -146,132 +137,97 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 测试用的一对上下文：发送端已登记对端密钥与地址，接收端已装好 PCM 回调。
+///
+/// 上下文必须随实例一起存活：导出层实例只保存上下文地址，不持有所有权。
+struct AudioPair {
+    sender: SafeContext,
+    receiver: SafeContext,
+}
+
+impl AudioPair {
+    fn new() -> Self {
+        let sender = create_context("sender-uuid");
+        let receiver = create_context("receiver-uuid");
+        set_temp_key(&sender, "remote-uuid");
+        set_temp_key(&receiver, "remote-uuid");
+        set_device_ip(&sender, "remote-uuid", "127.0.0.1");
+        install_receiver(&receiver);
+        Self { sender, receiver }
+    }
+
+    fn sender_core(&self) -> std::sync::Arc<notify_relay_core::api::Core> {
+        common::core_of(&self.sender)
+    }
+
+    fn receiver_core(&self) -> std::sync::Arc<notify_relay_core::api::Core> {
+        common::core_of(&self.receiver)
+    }
+}
+
+/// 起一轮收发：接收端先监听，随后发送端推送若干帧。
+fn push_frames(
+    core_a: &notify_relay_core::api::Core,
+    core_b: &notify_relay_core::api::Core,
+    port: u16,
+    frames: usize,
+) {
+    core_b.audio_start("recv".into(), port as i32, 48000, 2, "remote-uuid".into());
+    core_a.audio_start("send".into(), port as i32, 48000, 2, "remote-uuid".into());
+    let frame = sine_frame();
+    for _ in 0..frames {
+        core_a.audio_write_frame(frame.clone());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// 停止两端音频流。
+fn stop_pair(core_a: &notify_relay_core::api::Core, core_b: &notify_relay_core::api::Core) {
+    core_a.audio_stop();
+    core_b.audio_stop();
+}
+
+/// 三个用例共用的前置：监听器、端口与一对上下文。
+fn enter_serial_case() -> (AudioPair, u16) {
+    ensure_tcp_listener();
+    (AudioPair::new(), get_test_port())
+}
+
 #[test]
 fn test_audio_basic_loopback() {
     let _serial = serial();
     init_logger();
-    ensure_tcp_listener();
+    let (pair, port) = enter_serial_case();
+    let core_a = pair.sender_core();
+    let core_b = pair.receiver_core();
     reset_frames();
-    let port = get_test_port();
 
-    let mut ctx_a = create_context("sender-uuid");
-    let mut ctx_b = create_context("receiver-uuid");
-
-    set_temp_key(&mut ctx_a, "remote-uuid");
-    set_temp_key(&mut ctx_b, "remote-uuid");
-    set_device_ip(&mut ctx_a, "remote-uuid", "127.0.0.1");
-
-    let ctx_a_ptr = &mut ctx_a as *mut SafeContext as *mut c_void;
-    let ctx_b_ptr = &mut ctx_b as *mut SafeContext as *mut c_void;
-
-    let dir_recv = CString::new("recv").unwrap();
-    let dir_send = CString::new("send").unwrap();
-    let uuid = CString::new("remote-uuid").unwrap();
-
-    unsafe { ffi::audio_stream::nrc_register_audio_data_cb(ctx_b_ptr, Some(recv_callback)) };
-    unsafe {
-        ffi::audio_stream::nrc_audio_start(
-            ctx_b_ptr,
-            dir_recv.as_ptr(),
-            port as i32,
-            48000,
-            2,
-            uuid.as_ptr(),
-        );
-        ffi::audio_stream::nrc_audio_start(
-            ctx_a_ptr,
-            dir_send.as_ptr(),
-            port as i32,
-            48000,
-            2,
-            uuid.as_ptr(),
-        );
-    }
-
-    let frame = sine_frame();
-    for _ in 0..20 {
-        unsafe {
-            ffi::audio_stream::nrc_audio_write_frame(ctx_a_ptr, frame.as_ptr(), frame.len() as i32);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
+    push_frames(&core_a, &core_b, port, 20);
     assert!(wait_for_frames(1, Duration::from_secs(5)), "未收到音频帧");
-
-    ffi::audio_stream::nrc_audio_stop(ctx_a_ptr);
-    ffi::audio_stream::nrc_audio_stop(ctx_b_ptr);
+    stop_pair(&core_a, &core_b);
 
     let captured = RECEIVED_FRAMES.lock().unwrap();
     assert!(!captured.is_empty(), "未捕获到音频帧");
     let energy = rms(&captured[0]);
-    assert!(energy > 4000.0, "RMS 过低: {:.1}", energy);
+    assert!(energy > 4000.0, "RMS 过低: {energy:.1}");
 }
 
 #[test]
 fn test_audio_stop_start_idempotent() {
     let _serial = serial();
     init_logger();
-    ensure_tcp_listener();
-    let port = get_test_port();
-
-    let mut ctx_a = create_context("sender-uuid");
-    let mut ctx_b = create_context("receiver-uuid");
-
-    set_temp_key(&mut ctx_a, "remote-uuid");
-    set_temp_key(&mut ctx_b, "remote-uuid");
-    set_device_ip(&mut ctx_a, "remote-uuid", "127.0.0.1");
-
-    let ctx_a_ptr = &mut ctx_a as *mut SafeContext as *mut c_void;
-    let ctx_b_ptr = &mut ctx_b as *mut SafeContext as *mut c_void;
-
-    let dir_recv = CString::new("recv").unwrap();
-    let dir_send = CString::new("send").unwrap();
-    let uuid = CString::new("remote-uuid").unwrap();
+    let (pair, port) = enter_serial_case();
+    let core_a = pair.sender_core();
+    let core_b = pair.receiver_core();
 
     for round in 0..2 {
         reset_frames();
-
-        unsafe { ffi::audio_stream::nrc_register_audio_data_cb(ctx_b_ptr, Some(recv_callback)) };
-        unsafe {
-            ffi::audio_stream::nrc_audio_start(
-                ctx_b_ptr,
-                dir_recv.as_ptr(),
-                port as i32,
-                48000,
-                2,
-                uuid.as_ptr(),
-            );
-            ffi::audio_stream::nrc_audio_start(
-                ctx_a_ptr,
-                dir_send.as_ptr(),
-                port as i32,
-                48000,
-                2,
-                uuid.as_ptr(),
-            );
-        }
-
-        let frame = sine_frame();
-        for _ in 0..10 {
-            unsafe {
-                ffi::audio_stream::nrc_audio_write_frame(
-                    ctx_a_ptr,
-                    frame.as_ptr(),
-                    frame.len() as i32,
-                );
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
+        push_frames(&core_a, &core_b, port, 10);
         assert!(
             wait_for_frames(1, Duration::from_secs(5)),
-            "第 {} 轮: 未收到音频帧",
-            round
+            "第 {round} 轮: 未收到音频帧"
         );
-
-        ffi::audio_stream::nrc_audio_stop(ctx_a_ptr);
-        ffi::audio_stream::nrc_audio_stop(ctx_b_ptr);
-
+        stop_pair(&core_a, &core_b);
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -280,78 +236,26 @@ fn test_audio_stop_start_idempotent() {
 fn test_audio_reconnect_multiple() {
     let _serial = serial();
     init_logger();
-    ensure_tcp_listener();
-    let port = get_test_port();
-
-    let mut ctx_a = create_context("sender-uuid");
-    let mut ctx_b = create_context("receiver-uuid");
-
-    set_temp_key(&mut ctx_a, "remote-uuid");
-    set_temp_key(&mut ctx_b, "remote-uuid");
-    set_device_ip(&mut ctx_a, "remote-uuid", "127.0.0.1");
-
-    let ctx_a_ptr = &mut ctx_a as *mut SafeContext as *mut c_void;
-    let ctx_b_ptr = &mut ctx_b as *mut SafeContext as *mut c_void;
-
-    let dir_recv = CString::new("recv").unwrap();
-    let dir_send = CString::new("send").unwrap();
-    let uuid = CString::new("remote-uuid").unwrap();
+    let (pair, port) = enter_serial_case();
+    let core_a = pair.sender_core();
+    let core_b = pair.receiver_core();
 
     for round in 0..3 {
         reset_frames();
-
-        unsafe { ffi::audio_stream::nrc_register_audio_data_cb(ctx_b_ptr, Some(recv_callback)) };
-        unsafe {
-            ffi::audio_stream::nrc_audio_start(
-                ctx_b_ptr,
-                dir_recv.as_ptr(),
-                port as i32,
-                48000,
-                2,
-                uuid.as_ptr(),
-            );
-            ffi::audio_stream::nrc_audio_start(
-                ctx_a_ptr,
-                dir_send.as_ptr(),
-                port as i32,
-                48000,
-                2,
-                uuid.as_ptr(),
-            );
-        }
-
-        std::thread::sleep(Duration::from_millis(200));
-
-        let frame = sine_frame();
-        for _ in 0..10 {
-            unsafe {
-                ffi::audio_stream::nrc_audio_write_frame(
-                    ctx_a_ptr,
-                    frame.as_ptr(),
-                    frame.len() as i32,
-                );
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
+        push_frames(&core_a, &core_b, port, 10);
         assert!(
             wait_for_frames(5, Duration::from_secs(5)),
-            "第 {} 轮: 帧数不足",
-            round
+            "第 {round} 轮: 帧数不足"
         );
 
         let captured = RECEIVED_FRAMES.lock().unwrap().clone();
         let avg_rms: f64 = captured.iter().map(|x| rms(x)).sum::<f64>() / captured.len() as f64;
         assert!(
             avg_rms > 4000.0,
-            "第 {} 轮: 平均 RMS 过低: {:.1}",
-            round,
-            avg_rms
+            "第 {round} 轮: 平均 RMS 过低: {avg_rms:.1}"
         );
 
-        ffi::audio_stream::nrc_audio_stop(ctx_a_ptr);
-        ffi::audio_stream::nrc_audio_stop(ctx_b_ptr);
-
+        stop_pair(&core_a, &core_b);
         std::thread::sleep(Duration::from_millis(200));
     }
 }

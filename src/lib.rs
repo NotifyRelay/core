@@ -10,7 +10,6 @@ mod dedup;
 pub mod device_registry;
 pub mod diff;
 pub mod discovery;
-pub mod ffi;
 pub mod file_transfer;
 mod filter;
 pub mod handle;

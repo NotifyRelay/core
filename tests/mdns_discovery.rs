@@ -1,7 +1,7 @@
-//! mDNS 发现专项语义测试（tests/ffi_mdns_discovery.rs）
+//! mDNS 发现专项语义测试。
 //!
-//! 发现机制已由 UDP 广播迁移到 mDNS（DNS-SD），本测试验证发现结果进入
-//! 统一消费链后的语义，不依赖真实局域网组播，CI 可稳定执行：
+//! 发现机制由 mDNS（DNS-SD）承载，本测试验证发现结果进入统一消费链后的语义，
+//! 不依赖真实局域网组播，CI 可稳定执行：
 //! 1. 消费链登记 registry（供设备列表读取）；
 //! 2. 记录 device_ips（建连寻址来源）；
 //! 3. 登记 known_devices（心跳调度器的目标来源）；
@@ -10,10 +10,7 @@
 //! 自我过滤同属该链路：mDNS 组播会回环到本机，本机 uuid 的通告必须被忽略，
 //! 否则会把自身登记为远程设备并占掉发现配额。
 
-use std::os::raw::{c_char, c_void};
-use std::sync::Mutex;
-
-use notify_relay_core::ffi;
+use std::sync::{Arc, Mutex};
 
 mod common;
 use common::*;
@@ -26,7 +23,7 @@ const PEER_PORT: u16 = 23333;
 /// on_device_discovered 回调事件：(uuid, name, port, battery, device_type, ip)
 type DiscoveredEvent = (String, String, u16, i32, String, String);
 
-/// 记录 on_device_discovered 回调事件（回调为 extern "C"，无法捕获上下文）
+/// 记录 on_device_discovered 回调事件（回调闭包无法捕获测试局部状态）
 static DISCOVERED: Mutex<Vec<DiscoveredEvent>> = Mutex::new(Vec::new());
 
 /// 发现态容器是进程级共享：使用它的测试必须串行执行，
@@ -47,22 +44,20 @@ fn discovered() -> std::sync::MutexGuard<'static, Vec<DiscoveredEvent>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-extern "C" fn on_device_discovered(
-    uuid: *const c_char,
-    name_b64: *const c_char,
-    port: u16,
-    battery: i32,
-    device_type: *const c_char,
-    ip: *const c_char,
-    _user_data: *mut c_void,
-) {
-    discovered().push((
-        unsafe { read_cstr(uuid) },
-        unsafe { read_cstr(name_b64) },
-        port,
-        battery,
-        unsafe { read_cstr(device_type) },
-        unsafe { read_cstr(ip) },
+/// 在上下文的 router 上安装发现回调。
+fn install_discovered_callback(ctx: &notify_relay_core::SafeContext) {
+    let mut guard = ctx.lock().expect("取上下文锁");
+    guard.router.on_device_discovered = Some(Arc::new(
+        |uuid: &str, name: &str, port: u16, battery: i32, device_type: &str, ip: &str| {
+            discovered().push((
+                uuid.to_string(),
+                name.to_string(),
+                port,
+                battery,
+                device_type.to_string(),
+                ip.to_string(),
+            ));
+        },
     ));
 }
 
@@ -73,7 +68,7 @@ fn mdns_discovery_registers_peer_through_consumer() {
     discovered().clear();
 
     let ctx = create_ctx();
-    ffi::callbacks::nrc_set_on_device_discovered_cb(ctx_ptr(&ctx), Some(on_device_discovered));
+    install_discovered_callback(&ctx);
 
     // 本机身份必须先就绪：消费链以 local_uuid 判定自我通告
     {
@@ -95,7 +90,7 @@ fn mdns_discovery_registers_peer_through_consumer() {
     let dev = list
         .as_array()
         .and_then(|arr| arr.iter().find(|d| d["uuid"] == PEER_UUID))
-        .unwrap_or_else(|| panic!("发现结果应登记进设备列表: {}", list));
+        .unwrap_or_else(|| panic!("发现结果应登记进设备列表: {list}"));
     assert_eq!(dev["ip"], PEER_IP);
     assert_eq!(dev["port"], PEER_PORT);
     assert_eq!(dev["deviceType"], "phone");
@@ -123,7 +118,7 @@ fn mdns_discovery_registers_peer_through_consumer() {
     let ev = evs
         .iter()
         .find(|(u, _, _, _, _, _)| u == PEER_UUID)
-        .unwrap_or_else(|| panic!("应收到 {} 的 on_device_discovered 回调", PEER_UUID));
+        .unwrap_or_else(|| panic!("应收到 {PEER_UUID} 的 on_device_discovered 回调"));
     assert_eq!(ev.1, "Peer Device", "回调名称应为 base64 解码后的明文");
     assert_eq!(ev.2, PEER_PORT);
     assert_eq!(ev.3, 66);
@@ -138,7 +133,7 @@ fn mdns_discovery_ignores_self_announcement() {
     discovered().clear();
 
     let ctx = create_ctx();
-    ffi::callbacks::nrc_set_on_device_discovered_cb(ctx_ptr(&ctx), Some(on_device_discovered));
+    install_discovered_callback(&ctx);
     {
         let mut guard = ctx.lock().expect("取上下文锁");
         guard.local_uuid = LOCAL_UUID.to_string();
@@ -161,6 +156,7 @@ fn mdns_discovery_ignores_self_announcement() {
         );
     }
 }
+
 /// 服务下线后必须清理发现态，否则设备永久挂在列表里并被反复重拨。
 #[test]
 fn mdns_service_removed_clears_discovery_state() {
@@ -183,7 +179,7 @@ fn mdns_service_removed_clears_discovery_state() {
     }
 
     // 模拟其 mDNS 服务下线（Goodbye）
-    let fullname = format!("nr-{}._notifyrelay._udp.local.", PEER_UUID);
+    let fullname = format!("nr-{PEER_UUID}._notifyrelay._udp.local.");
     notify_relay_core::discovery::mdns::handle_service_removed_for_test(
         ctx_ptr(&ctx) as usize,
         &fullname,
@@ -218,7 +214,7 @@ fn mdns_service_removed_ignores_self() {
         guard.discovery.add_known_device(SELF_UUID, "127.0.0.1");
     }
 
-    let fullname = format!("nr-{}._notifyrelay._udp.local.", SELF_UUID);
+    let fullname = format!("nr-{SELF_UUID}._notifyrelay._udp.local.");
     notify_relay_core::discovery::mdns::handle_service_removed_for_test(
         ctx_ptr(&ctx) as usize,
         &fullname,

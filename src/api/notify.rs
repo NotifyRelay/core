@@ -2,6 +2,8 @@
 //!
 //! 判定与构造的唯一实现在 [`crate::notify_forward`]；本层只做类型映射。
 
+use super::types::*;
+
 /// 本机通知是否应转发给对端。
 ///
 /// 判定顺序：自身通知 → 启用条目命中 → 标题或正文为空。
@@ -44,39 +46,32 @@ pub fn notification_record_key(time: i64, package_name: String, device_uuid: Str
 
 /// 构造 `DATA_NOTIFICATION` 新增报文；字段与顺序为对端解析契约。
 #[uniffi::export]
-#[allow(clippy::too_many_arguments)]
-pub fn build_local_notification_payload(
-    notification_key: String,
-    time: i64,
-    package_name: String,
-    app_name: String,
-    title: String,
-    text: String,
-    app_icon: String,
-    is_locked: bool,
-) -> String {
-    crate::notify_forward::build_local_notification_payload(
-        &notification_key,
-        time,
-        &package_name,
-        &app_name,
-        &title,
-        &text,
-        &app_icon,
-        is_locked,
-    )
+pub fn build_local_notification_payload(fields: LocalNotificationPayload) -> WireMessage {
+    WireMessage {
+        header: "DATA_NOTIFICATION".to_string(),
+        payload: crate::notify_forward::build_local_notification_payload(
+            &fields.notification_key,
+            fields.time,
+            &fields.package_name,
+            &fields.app_name,
+            &fields.title,
+            &fields.text,
+            &fields.app_icon,
+            fields.is_locked,
+        ),
+    }
 }
 
 /// 构造聊天测试报文；五字段与顺序为对端解析契约。
 #[uniffi::export]
-pub fn build_chat_payload(
-    package_name: String,
-    app_name: String,
-    title: String,
-    text: String,
-    time: i64,
-) -> String {
-    crate::notify_forward::build_chat_payload(&package_name, &app_name, &title, &text, time)
+pub fn build_chat_payload(fields: ChatPayload) -> String {
+    crate::notify_forward::build_chat_payload(
+        &fields.package_name,
+        &fields.app_name,
+        &fields.title,
+        &fields.text,
+        fields.time,
+    )
 }
 
 /// 去掉形如 `(xxx)` 的首个串首括注前缀并 trim。

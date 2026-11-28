@@ -191,28 +191,20 @@ fn skipped(reason: &str) -> String {
 
 // ===== 上下文级剪贴板入口 =====
 
-/// 剪贴板内容变化入口（供 ABI / UniFFI 共用）。
+/// 剪贴板内容变化入口。
 ///
 /// 内部完成类型归一化、内容去重、防循环、频率限制与 2MB 阈值判定，
 /// 通过后直接构造报文按 targets 逐个入队发送。
 pub fn on_changed_for(
     ctx_ptr: usize,
     queue_handle: u64,
-    targets_json: &str,
+    targets: &[String],
     mime: &str,
     content: &str,
     now_ms: i64,
     force: bool,
 ) -> String {
-    // 目标列表由平台拼装：解析失败与"没有目标"是两回事，静默当成空列表会让发送
-    // 永远不发生且不留线索（平台手拼 JSON 出错时就是这样）。
-    let targets: Vec<String> = match serde_json::from_str::<Vec<String>>(targets_json) {
-        Ok(list) => list.into_iter().filter(|u| !u.is_empty()).collect(),
-        Err(e) => {
-            log::warn!("剪贴板目标列表 JSON 无效: {e}");
-            return skipped("目标列表解析失败");
-        }
-    };
+    let targets: Vec<String> = targets.iter().filter(|u| !u.is_empty()).cloned().collect();
     if targets.is_empty() {
         return skipped("no targets");
     }
@@ -312,23 +304,44 @@ mod tests {
     }
 
     #[test]
-    fn test_on_changed_for_reports_malformed_targets() {
-        // 平台手拼 JSON 出错时必须留下可观察原因，而不是静默按"没有目标"处理
+    fn test_on_changed_for_without_targets_reports_reason() {
+        // 空目标必须留下可观察原因，而不是静默视为已发送
         let ctx = crate::SafeContext::new(crate::CoreContext::new());
         let ctx_ptr = &ctx as *const crate::SafeContext as usize;
         let q = queue();
-        let queue_handle = crate::ffi::handle::put(&q as *const _ as *mut std::os::raw::c_void);
+        let queue_handle = crate::handle::put(&q as *const _ as *mut std::os::raw::c_void);
+        let empty: Vec<String> = Vec::new();
         let result = on_changed_for(
             ctx_ptr,
             queue_handle,
-            "[ + it.uuid + ]",
+            &empty,
             "text/plain",
             "hello",
             1000,
             false,
         );
-        assert!(result.contains("目标列表解析失败"), "unexpected: {result}");
+        assert!(result.contains("no targets"), "unexpected: {result}");
         assert_eq!(q.pending_count(), 0);
+    }
+
+    #[test]
+    fn test_on_changed_for_drops_blank_targets() {
+        // 空串目标不构成有效目标
+        let ctx = crate::SafeContext::new(crate::CoreContext::new());
+        let ctx_ptr = &ctx as *const crate::SafeContext as usize;
+        let q = queue();
+        let queue_handle = crate::handle::put(&q as *const _ as *mut std::os::raw::c_void);
+        let blank = vec![String::new()];
+        let result = on_changed_for(
+            ctx_ptr,
+            queue_handle,
+            &blank,
+            "text/plain",
+            "hello",
+            1000,
+            false,
+        );
+        assert!(result.contains("no targets"), "unexpected: {result}");
     }
 
     #[test]

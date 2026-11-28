@@ -10,18 +10,23 @@ impl Core {
     ///
     /// header 的 DATA_ 前缀规范化、去重键推导与 3s 发送去重均在内部完成。
     /// 返回 true=已入队（命中去重也视为成功）。
-    pub fn enqueue_message(&self, device_uuid: String, header: String, plaintext: String) -> bool {
+    pub fn enqueue_message(
+        &self,
+        device_uuid: String,
+        header: String,
+        plaintext: String,
+    ) -> Result<bool, super::CoreError> {
         let queue = self.queue_handle();
-        crate::sender_queue::enqueue_message(
+        Ok(crate::sender_queue::enqueue_message(
             self.ctx_ptr() as usize,
             queue,
             &device_uuid,
             &header,
             &plaintext,
-        ) == 1
+        ) == 1)
     }
 
-    /// 发送队列是否已就绪（`start_core` 已创建队列）。
+    /// 发送队列是否已就绪（[\`Core::start_core\`] 已创建队列）。
     pub fn is_sender_queue_ready(&self) -> bool {
         self.queue_handle() != 0
     }
@@ -156,11 +161,9 @@ impl Core {
     // ===== 网络与服务 =====
 
     /// 移除指定设备的连接。
-    pub fn remove_device_session(&self, uuid: String) -> i32 {
-        let Ok(mut guard) = self.ctx().lock() else {
-            return -1;
-        };
-        crate::network::remove_session(&mut guard, &uuid)
+    pub fn remove_device_session(&self, uuid: String) -> Result<i32, super::CoreError> {
+        let mut guard = self.lock()?;
+        Ok(crate::network::remove_session(&mut guard, &uuid))
     }
 
     /// 网络变化通知（重启已知设备扫描器）；`local_ip` 为空表示未取到。
@@ -226,72 +229,59 @@ impl Core {
     // ===== 发现与重连 =====
 
     /// 登记已知设备。
-    pub fn add_known_device(&self, uuid: String, ip: String) {
-        let Ok(mut guard) = self.ctx().lock() else {
-            return;
-        };
+    pub fn add_known_device(&self, uuid: String, ip: String) -> Result<(), super::CoreError> {
+        let mut guard = self.lock()?;
         crate::discovery::add_known_device(&mut guard, &uuid, &ip);
+        Ok(())
     }
 
     /// 移除已知设备。
-    pub fn remove_known_device(&self, uuid: String) {
-        let Ok(mut guard) = self.ctx().lock() else {
-            return;
-        };
+    pub fn remove_known_device(&self, uuid: String) -> Result<(), super::CoreError> {
+        let mut guard = self.lock()?;
         crate::discovery::remove_known_device(&mut guard, &uuid);
+        Ok(())
     }
 
     /// 登记重连目标。
-    pub fn reconnect_add_target(&self, uuid: String, ip: String) {
-        let Ok(mut guard) = self.ctx().lock() else {
-            return;
-        };
+    pub fn reconnect_add_target(&self, uuid: String, ip: String) -> Result<(), super::CoreError> {
+        let mut guard = self.lock()?;
         crate::reconnect::add_target(&mut guard, &uuid, &ip);
+        Ok(())
     }
 
     /// 移除重连目标。
-    pub fn reconnect_remove_target(&self, uuid: String) {
-        let Ok(mut guard) = self.ctx().lock() else {
-            return;
-        };
+    pub fn reconnect_remove_target(&self, uuid: String) -> Result<(), super::CoreError> {
+        let mut guard = self.lock()?;
         crate::reconnect::remove_target(&mut guard, &uuid);
+        Ok(())
     }
 
     // ===== 过滤 =====
 
     /// 设置远端过滤配置（JSON）。
-    pub fn set_filter_config(&self, config_json: String) -> i32 {
-        let Ok(guard) = self.ctx().lock() else {
-            return -1;
-        };
-        if crate::filter::set_config_json(&guard.filter, &config_json) {
-            0
-        } else {
-            -1
-        }
+    pub fn set_filter_config(&self, config_json: String) -> Result<bool, super::CoreError> {
+        let guard = self.lock()?;
+        Ok(crate::filter::set_config_json(&guard.filter, &config_json))
     }
 
     /// 由远端包名映射到本机包名。
-    pub fn map_local_package(&self, remote_package: String) -> String {
-        let Ok(guard) = self.ctx().lock() else {
-            return remote_package;
-        };
-        crate::filter::map_local_package(&guard.filter, &remote_package)
+    pub fn map_local_package(&self, remote_package: String) -> Result<String, super::CoreError> {
+        let guard = self.lock()?;
+        Ok(crate::filter::map_local_package(
+            &guard.filter,
+            &remote_package,
+        ))
     }
 
-    /// 检查过滤模式：返回 1=通过，0=被过滤。
+    /// 检查过滤模式：true=通过，false=被过滤。
     pub fn check_filter_mode(
         &self,
         mapped_package: String,
-        original_package: String,
         title: String,
         text: String,
-    ) -> i32 {
-        let _ = original_package;
-        let Ok(guard) = self.ctx().lock() else {
-            return 1;
-        };
-        i32::from(crate::filter::check_mode(
+    ) -> Result<bool, super::CoreError> {
+        let guard = self.lock()?;
+        Ok(crate::filter::check_mode(
             &guard.filter,
             &mapped_package,
             &title,
@@ -304,8 +294,7 @@ impl Core {
     /// 统一去重接口：action 0=check_and_pend / 1=mark_sent / 2=clear_pending / 3=cleanup。
     ///
     /// `arg1_ms` 是 action 0/1 的窗口长度；action 3 按各条目自身过期时刻清理，不再需要窗口参数。
-    /// `arg2_ms` 无作用，仅为保持既有调用方签名不变。
-    pub fn dedup(&self, action: i32, dedup_key: String, arg1_ms: i64, _arg2_ms: i64) -> i32 {
+    pub fn dedup(&self, action: i32, dedup_key: String, arg1_ms: i64) -> i32 {
         crate::dedup::with_handle(self.ctx_ptr() as usize, -1, |state| {
             crate::dedup::apply_action(state, action, &dedup_key, arg1_ms)
         })
@@ -321,7 +310,7 @@ impl Core {
 }
 
 impl Core {
-    /// 发送队列句柄（由 `start_core` 创建）；未启动时为 0。
+    /// 发送队列句柄（由 [\`Core::start_core\`] 创建）；未启动时为 0。
     pub(crate) fn queue_handle(&self) -> u64 {
         crate::sender_queue::handle_of(self.ctx_ptr() as usize)
     }

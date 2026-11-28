@@ -54,10 +54,11 @@ fn should_request_icon(
     }
 }
 
-/// 批量过滤并构造图标请求报文。
-/// 返回 JSON：{"type":"ICON_REQUEST","packageNames":[...],"time":now}（多包）
-///           或 {"type":"ICON_REQUEST","packageName":"...","time":now}（单包）
-/// 无需请求时返回空 JSON {}。
+/// 批量过滤并构造图标请求。
+///
+/// 返回实际请求的包名与已序列化的报文体；无需请求时包名为空、报文体为空串。
+/// 报文形如 `{"type":"ICON_REQUEST","packageNames":[...],"time":now}`（多包）
+/// 或 `{"type":"ICON_REQUEST","packageName":"...","time":now}`（单包）。
 pub fn prepare_icon_request(
     state: &mut AppSyncState,
     packages: &[String],
@@ -66,7 +67,7 @@ pub fn prepare_icon_request(
     app_device: &HashMap<String, Vec<String>>,
     source_device_uuid: &str,
     now: i64,
-) -> String {
+) -> (Vec<String>, String) {
     // 清理过期 pending
     state
         .pending_icons
@@ -89,7 +90,7 @@ pub fn prepare_icon_request(
         .collect();
 
     if need.is_empty() {
-        return "{}".to_string();
+        return (Vec::new(), String::new());
     }
 
     for p in &need {
@@ -109,7 +110,7 @@ pub fn prepare_icon_request(
                 .collect(),
         );
     }
-    obj.to_string()
+    (need, obj.to_string())
 }
 
 /// 清除已完成的图标请求登记（收到响应或关联成功后调用）
@@ -234,82 +235,6 @@ pub fn parse_applist_response(payload: &str) -> String {
     .to_string()
 }
 
-// ===== 上下文级应用同步入口 =====
-
-fn parse_str_array(s: &str) -> Vec<String> {
-    serde_json::from_str::<Vec<String>>(s)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|x| !x.is_empty())
-        .collect()
-}
-
-fn parse_map(s: &str) -> std::collections::HashMap<String, Vec<String>> {
-    let mut map = std::collections::HashMap::new();
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
-        if let Some(obj) = v.as_object() {
-            for (k, val) in obj {
-                if let Some(arr) = val.as_array() {
-                    let uuids: Vec<String> = arr
-                        .iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .filter(|x| !x.is_empty())
-                        .collect();
-                    map.insert(k.clone(), uuids);
-                }
-            }
-        }
-    }
-    map
-}
-
-/// 图标请求聚合入口（供 ABI / UniFFI 共用）。
-///
-/// `release_pending` 为真时先解除同批包名的旧登记，再交给 prepare 重新判定。
-#[allow(clippy::too_many_arguments)]
-pub fn request_icons_for(
-    ctx_ptr: usize,
-    packages_json: &str,
-    installed_json: &str,
-    cached_json: &str,
-    app_device_json: &str,
-    source_device_uuid: &str,
-    now_ms: i64,
-    release_pending: bool,
-) -> String {
-    let packages = parse_str_array(packages_json);
-    let installed = parse_str_array(installed_json);
-    let cached = parse_str_array(cached_json);
-    let app_device = parse_map(app_device_json);
-
-    let ctx = unsafe { &*(ctx_ptr as *const crate::SafeContext) };
-    let Ok(mut guard) = ctx.lock() else {
-        return "{}".to_string();
-    };
-    if release_pending {
-        clear_icon_pending(&mut guard.app_sync, &packages);
-    }
-    prepare_icon_request(
-        &mut guard.app_sync,
-        &packages,
-        &installed,
-        &cached,
-        &app_device,
-        source_device_uuid,
-        now_ms,
-    )
-}
-
-/// 清除已完成的图标请求登记。
-pub fn clear_icon_pending_for(ctx_ptr: usize, packages_json: &str) {
-    let packages = parse_str_array(packages_json);
-    let ctx = unsafe { &*(ctx_ptr as *const crate::SafeContext) };
-    let Ok(mut guard) = ctx.lock() else {
-        return;
-    };
-    clear_icon_pending(&mut guard.app_sync, &packages);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,8 +242,10 @@ mod tests {
     #[test]
     fn test_prepare_icon_request_empty() {
         let mut state = AppSyncState::new();
-        let result = prepare_icon_request(&mut state, &[], &[], &[], &HashMap::new(), "dev1", 1000);
-        assert_eq!(result, "{}");
+        let (need, payload) =
+            prepare_icon_request(&mut state, &[], &[], &[], &HashMap::new(), "dev1", 1000);
+        assert!(need.is_empty());
+        assert!(payload.is_empty());
     }
 
     #[test]
@@ -333,7 +260,8 @@ mod tests {
             "dev1",
             1000,
         );
-        assert!(result.contains("\"packageName\":\"com.a\""));
+        assert_eq!(result.0, vec!["com.a".to_string()]);
+        assert!(result.1.contains("\"packageName\":\"com.a\""));
         assert!(state.pending_icons.contains_key("com.a"));
     }
 
@@ -353,7 +281,8 @@ mod tests {
             "dev1",
             1000,
         );
-        assert!(result.contains("\"packageName\":\"com.need\""));
+        assert_eq!(result.0, vec!["com.need".to_string()]);
+        assert!(result.1.contains("\"packageName\":\"com.need\""));
     }
 
     #[test]
@@ -369,7 +298,7 @@ mod tests {
             "dev1",
             1000,
         );
-        assert_eq!(result, "{}");
+        assert!(result.0.is_empty());
     }
 
     #[test]
@@ -387,7 +316,7 @@ mod tests {
             "dev1",
             1000,
         );
-        assert_eq!(result, "{}");
+        assert!(result.0.is_empty());
         // 关联包含源设备：应请求
         app_device.insert(
             "com.both".to_string(),
@@ -402,7 +331,7 @@ mod tests {
             "dev1",
             1000,
         );
-        assert!(result2.contains("\"com.both\""));
+        assert_eq!(result2.0, vec!["com.both".to_string()]);
     }
 
     #[test]

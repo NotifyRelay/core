@@ -10,12 +10,17 @@ use crate::SafeContext;
 
 mod callbacks;
 mod file;
+mod json;
 mod media;
 mod notify;
 mod pairing;
 mod send;
 mod state;
+pub mod types;
 mod util;
+pub use self::notify::*;
+pub use self::types::*;
+pub use self::util::*;
 
 /// 核心上下文句柄。
 ///
@@ -29,6 +34,35 @@ pub struct Core {
 unsafe impl Send for Core {}
 unsafe impl Sync for Core {}
 
+/// 调用失败原因。
+///
+/// 上下文锁不可获取、核心未启动等「调用无法继续」的情形一律返回本错误，
+/// 不返回占位字符串或占位结构。
+#[derive(Debug, uniffi::Error)]
+pub enum CoreError {
+    /// 上下文不可用：实例已关停或内部锁中毒。
+    Unavailable,
+}
+
+impl std::fmt::Display for CoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CoreError::Unavailable => write!(f, "核心上下文不可用"),
+        }
+    }
+}
+
+impl std::error::Error for CoreError {}
+
+impl CoreError {
+    /// 上下文锁不可获取时的统一错误。
+    pub(crate) fn from_lock<T>(
+        result: Result<T, std::sync::PoisonError<T>>,
+    ) -> Result<T, CoreError> {
+        result.map_err(|_| CoreError::Unavailable)
+    }
+}
+
 impl Core {
     /// 上下文裸指针。
     pub(crate) fn ctx_ptr(&self) -> *mut c_void {
@@ -38,6 +72,21 @@ impl Core {
     /// 上下文引用。
     pub(crate) fn ctx(&self) -> &SafeContext {
         unsafe { &*(self.ptr as *const SafeContext) }
+    }
+
+    /// 取上下文锁；不可用时返回 [`CoreError::Unavailable`]。
+    pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, crate::CoreContext>, CoreError> {
+        CoreError::from_lock(self.ctx().lock())
+    }
+}
+
+impl Core {
+    /// 接管既有上下文指针，不初始化日志桥与后台线程。
+    ///
+    /// 供集成测试以隔离上下文驱动同一套导出接口，生产路径使用 [`Core::new`]。
+    #[doc(hidden)]
+    pub fn attach_context(ptr: usize) -> Arc<Self> {
+        Arc::new(Self { ptr })
     }
 }
 
@@ -77,10 +126,4 @@ impl Core {
     pub fn is_shutdown_requested(&self) -> bool {
         crate::lifecycle::is_shutdown_requested()
     }
-}
-
-/// ABI 探针：返回核心库 crate 版本。
-#[uniffi::export]
-pub fn abi_probe() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
 }

@@ -164,11 +164,6 @@ fn decrypt_state_text(device_uuid: &str, encrypted_b64: &str) -> Option<String> 
         .map(|plain| String::from_utf8_lossy(&plain).to_string())
 }
 
-/// 反序列化成功标记
-const DESERIALIZE_OK_JSON: &str = r#"{"ok":true}"#;
-/// 反序列化失败标记
-const DESERIALIZE_FAIL_JSON: &str = r#"{"ok":false}"#;
-
 /// 加密明文；失败返回 `None`。
 pub fn encrypt_local_state(
     _ctx: &mut CoreContext,
@@ -187,38 +182,22 @@ pub fn decrypt_local_state(
     decrypt_state_text(device_uuid, encrypted_b64)
 }
 
-/// 本地状态序列化聚合入口：导出密钥状态，按 `encrypt` 决定是否加密。
-pub fn serialize_local_state(
-    ctx: &mut CoreContext,
-    device_uuid: &str,
-    encrypt: bool,
-) -> Option<String> {
-    let json = build_state_json(ctx)?;
-    if !encrypt {
-        return Some(json);
-    }
-    encrypt_state_text(device_uuid, &json)
-}
-
 /// 本地状态反序列化聚合入口：按 `encrypted` 决定是否解密，再导入密钥状态。
 ///
-/// 返回 `{"ok":true}` 或 `{"ok":false}`。
+/// 解密失败或状态无法解析时返回 `false`，此时上下文保持调用前状态。
 pub fn deserialize_local_state(
     ctx: &mut CoreContext,
     payload: &str,
     device_uuid: &str,
     encrypted: bool,
-) -> String {
+) -> bool {
     let plain = if encrypted {
         match decrypt_state_text(device_uuid, payload) {
             Some(p) => p,
-            None => return DESERIALIZE_FAIL_JSON.to_string(),
+            None => return false,
         }
     } else {
         payload.to_string()
     };
-    if !apply_state_json(ctx, &plain) {
-        return DESERIALIZE_FAIL_JSON.to_string();
-    }
-    DESERIALIZE_OK_JSON.to_string()
+    apply_state_json(ctx, &plain)
 }

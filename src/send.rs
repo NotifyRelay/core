@@ -1,7 +1,6 @@
 //! 发链路：握手、配对、ACCEPT/REJECT、广播发现、配对码与主动连接。
 //!
-//! 全部为领域实现，入参/出参均为 Rust 类型；C ABI 与 UniFFI 的适配分别由
-//! `ffi::send` 与 `api` 完成。
+//! 全部为领域实现，入参/出参均为 Rust 类型；Kotlin 绑定由 `api` 导出。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
