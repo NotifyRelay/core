@@ -15,29 +15,8 @@ fn strs(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
 
-fn prepare(
-    core: &notify_relay_core::api::Core,
-    packages: &[&str],
-    installed: &[&str],
-    cached: &[&str],
-    app_device_map: &[(&str, &[&str])],
-    source: &str,
-    now_ms: i64,
-) -> IconRequest {
-    core.app_sync_request_icons(
-        IconQuery {
-            packages: strs(packages),
-            installed: strs(installed),
-            cached: strs(cached),
-            app_device: app_device(app_device_map),
-            source_device_uuid: source.into(),
-            now_ms,
-        },
-        false,
-    )
-    .unwrap()
-}
-
+/// 发起一次图标请求；`release_pending` 决定是否先解除同批包名的旧登记。
+#[allow(clippy::too_many_arguments)]
 fn request_icons(
     core: &notify_relay_core::api::Core,
     packages: &[&str],
@@ -46,6 +25,7 @@ fn request_icons(
     app_device_map: &[(&str, &[&str])],
     source: &str,
     now_ms: i64,
+    release_pending: bool,
 ) -> IconRequest {
     core.app_sync_request_icons(
         IconQuery {
@@ -56,7 +36,7 @@ fn request_icons(
             source_device_uuid: source.into(),
             now_ms,
         },
-        true,
+        release_pending,
     )
     .unwrap()
 }
@@ -65,7 +45,7 @@ fn request_icons(
 fn test_prepare_icon_request_filters_installed_and_cached() {
     let ctx = create_ctx();
     let core = core_of(&ctx);
-    let result = prepare(
+    let result = request_icons(
         &core,
         &["com.a", "com.b", "com.c", "com.d"],
         &["com.b"],
@@ -73,6 +53,7 @@ fn test_prepare_icon_request_filters_installed_and_cached() {
         &[],
         "dev-1",
         1000,
+        false,
     );
     // 仅未安装且未缓存的包进入请求
     assert_eq!(result.package_names, vec!["com.a", "com.d"]);
@@ -83,7 +64,7 @@ fn test_prepare_icon_request_filters_installed_and_cached() {
 fn test_prepare_icon_request_single_package_uses_package_name() {
     let ctx = create_ctx();
     let core = core_of(&ctx);
-    let result = prepare(
+    let result = request_icons(
         &core,
         &["com.a", "com.b"],
         &["com.b"],
@@ -91,6 +72,7 @@ fn test_prepare_icon_request_single_package_uses_package_name() {
         &[],
         "dev-1",
         1000,
+        false,
     );
     // 仅剩一个待请求包时使用 packageName 字段（与平台端解析契约一致）
     assert!(result.payload.contains("\"packageName\":\"com.a\""));
@@ -101,7 +83,7 @@ fn test_prepare_icon_request_device_association() {
     let ctx = create_ctx();
     let core = core_of(&ctx);
     // 包关联了源设备 dev-1 → 请求
-    let result = prepare(
+    let result = request_icons(
         &core,
         &["com.a"],
         &[],
@@ -109,10 +91,11 @@ fn test_prepare_icon_request_device_association() {
         &[("com.a", &["dev-1"])],
         "dev-1",
         1000,
+        false,
     );
     assert_eq!(result.package_names, vec!["com.a"]);
     // 包关联的是其它设备（非源设备）→ 不请求
-    let result2 = prepare(
+    let result2 = request_icons(
         &core,
         &["com.other"],
         &[],
@@ -120,6 +103,7 @@ fn test_prepare_icon_request_device_association() {
         &[("com.other", &["dev-2"])],
         "dev-1",
         2000,
+        false,
     );
     assert!(result2.package_names.is_empty());
     assert!(result2.payload.is_empty());
@@ -129,7 +113,16 @@ fn test_prepare_icon_request_device_association() {
 fn test_prepare_icon_request_all_cached_empty() {
     let ctx = create_ctx();
     let core = core_of(&ctx);
-    let result = prepare(&core, &["com.a"], &[], &["com.a"], &[], "dev-1", 1000);
+    let result = request_icons(
+        &core,
+        &["com.a"],
+        &[],
+        &["com.a"],
+        &[],
+        "dev-1",
+        1000,
+        false,
+    );
     // 全部已缓存 → 无需请求
     assert!(result.package_names.is_empty());
 }
@@ -168,14 +161,41 @@ fn test_parse_applist_response() {
 fn test_clear_icon_pending_after_prepare() {
     let ctx = create_ctx();
     let core = core_of(&ctx);
-    let _ = prepare(&core, &["com.a", "com.b"], &[], &[], &[], "dev-1", 1000);
+    let _ = request_icons(
+        &core,
+        &["com.a", "com.b"],
+        &[],
+        &[],
+        &[],
+        "dev-1",
+        1000,
+        false,
+    );
     // TTL 内再次 prepare 视为进行中
-    let r2 = prepare(&core, &["com.a", "com.b"], &[], &[], &[], "dev-1", 2000);
+    let r2 = request_icons(
+        &core,
+        &["com.a", "com.b"],
+        &[],
+        &[],
+        &[],
+        "dev-1",
+        2000,
+        false,
+    );
     assert!(r2.package_names.is_empty());
     // 清理后再次请求应重新生成
     core.app_sync_clear_icon_pending(strs(&["com.a", "com.b"]))
         .unwrap();
-    let r3 = prepare(&core, &["com.a", "com.b"], &[], &[], &[], "dev-1", 3000);
+    let r3 = request_icons(
+        &core,
+        &["com.a", "com.b"],
+        &[],
+        &[],
+        &[],
+        "dev-1",
+        3000,
+        false,
+    );
     assert_eq!(r3.package_names, vec!["com.a", "com.b"]);
 }
 
@@ -189,13 +209,13 @@ fn test_request_icons_matches_two_step_primitives() {
     let packages = ["com.a", "com.b", "com.c"];
 
     // 两个上下文都先登记同一批包名，使 pending 状态一致
-    let _ = prepare(&agg, &packages, &[], &[], &[], "dev-1", 900);
-    let _ = prepare(&two, &packages, &[], &[], &[], "dev-1", 900);
+    let _ = request_icons(&agg, &packages, &[], &[], &[], "dev-1", 900, false);
+    let _ = request_icons(&two, &packages, &[], &[], &[], "dev-1", 900, false);
 
     // 两步：先清空候选包名登记，再 prepare
     two.app_sync_clear_icon_pending(strs(&packages)).unwrap();
-    let two_step = prepare(&two, &packages, &[], &[], &[], "dev-1", 1000);
-    let aggregated = request_icons(&agg, &packages, &[], &[], &[], "dev-1", 1000);
+    let two_step = request_icons(&two, &packages, &[], &[], &[], "dev-1", 1000, false);
+    let aggregated = request_icons(&agg, &packages, &[], &[], &[], "dev-1", 1000, true);
     assert_eq!(aggregated.package_names, two_step.package_names);
     assert_eq!(aggregated.payload, two_step.payload);
     assert_eq!(aggregated.package_names.len(), 3);
@@ -206,15 +226,15 @@ fn test_request_icons_clears_previous_pending() {
     // 聚合入口自带旧登记解除：连续调用仍能重新生成请求报文
     let ctx = create_ctx();
     let core = core_of(&ctx);
-    let first = request_icons(&core, &["com.a"], &[], &[], &[], "dev-1", 1000);
+    let first = request_icons(&core, &["com.a"], &[], &[], &[], "dev-1", 1000, false);
     assert_eq!(first.package_names, vec!["com.a"]);
 
     // 对照：两步原语不做 clear 时，同一 TTL 窗口内被判定为进行中
-    let still_pending = prepare(&core, &["com.a"], &[], &[], &[], "dev-1", 2000);
+    let still_pending = request_icons(&core, &["com.a"], &[], &[], &[], "dev-1", 2000, false);
     assert!(still_pending.package_names.is_empty());
 
     // 聚合入口自带 clear，同一时间点仍能重新生成
-    let second = request_icons(&core, &["com.a"], &[], &[], &[], "dev-1", 2000);
+    let second = request_icons(&core, &["com.a"], &[], &[], &[], "dev-1", 2000, true);
     assert_eq!(second.package_names, vec!["com.a"]);
 }
 
@@ -231,6 +251,7 @@ fn test_request_icons_still_honors_filters() {
         &[("com.other", &["dev-2"])],
         "dev-1",
         1000,
+        true,
     );
     assert!(result.package_names.is_empty());
 }

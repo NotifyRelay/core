@@ -26,25 +26,11 @@ fn test_ecdh_negotiation_rounds_stable() {
     // 多轮完整协商，双方密钥始终一致且为合法 32 字节 AES key
     use base64::Engine;
     for round in 0..5 {
-        let ctx_a = create_ctx();
-        let ctx_b = create_ctx();
-        let a = core_of(&ctx_a);
-        let b = core_of(&ctx_b);
-        a.ecdh_generate_keypair().unwrap();
-        b.ecdh_generate_keypair().unwrap();
-        let pub_a = a.ecdh_get_public_key().unwrap().unwrap();
-        let pub_b = b.ecdh_get_public_key().unwrap().unwrap();
-        assert!(a.ecdh_derive_shared_secret("peer-b".into(), pub_b).unwrap());
-        assert!(b.ecdh_derive_shared_secret("peer-a".into(), pub_a).unwrap());
-        let exp_a = a.export_device_key("peer-b".into()).unwrap().unwrap();
-        let exp_b = b.export_device_key("peer-a".into()).unwrap().unwrap();
-        assert_eq!(
-            exp_a.aes_key_b64, exp_b.aes_key_b64,
-            "第 {round} 轮协商密钥不一致"
-        );
+        let pair = negotiate_pair();
+        assert!(pair.keys_agree(), "第 {round} 轮协商密钥不一致");
         // 协商产物必须是合法 32 字节密钥（可直接用于 AES）
         let decoded = base64::engine::general_purpose::STANDARD
-            .decode(&exp_a.aes_key_b64)
+            .decode(&pair.key_a.aes_key_b64)
             .unwrap();
         assert_eq!(decoded.len(), 32);
     }

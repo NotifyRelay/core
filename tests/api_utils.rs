@@ -173,8 +173,8 @@ fn test_dedup_action_semantics() {
     // action=2 清除 pending → 0，之后可再次发送
     assert_eq!(core.dedup(2, key.clone(), 0), 0);
     assert_eq!(core.dedup(0, key.clone(), 60000), 1);
-    // action=1 标记已发送 → 0，TTL 内重复 → 0
-    assert_eq!(core.dedup(1, key.clone(), 0), 0);
+    // action=1 标记已发送（同窗口长度）→ 0，TTL 内重复 → 0
+    assert_eq!(core.dedup(1, key.clone(), 60000), 0);
     assert_eq!(core.dedup(0, key.clone(), 60000), 0);
     // action=3 按各条目自身过期时刻清理 → 0；60s 窗口内条目仍在，重复查询仍为 0
     assert_eq!(core.dedup(3, key.clone(), 0), 0);

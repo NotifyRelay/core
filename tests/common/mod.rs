@@ -221,3 +221,55 @@ pub fn quic_pair() -> QuicPair {
         frames: rx,
     }
 }
+// ==================== ECDH 协商 ====================
+
+/// 一对已完成 ECDH 协商的上下文。
+///
+/// 上下文必须随实例一起存活：导出层实例只保存上下文地址，不持有所有权。
+pub struct NegotiatedPair {
+    ctx_a: SafeContext,
+    ctx_b: SafeContext,
+    /// A 侧导出的对端（peer-b）密钥。
+    pub key_a: notify_relay_core::api::types::DeviceKey,
+    /// B 侧导出的对端（peer-a）密钥。
+    pub key_b: notify_relay_core::api::types::DeviceKey,
+}
+
+impl NegotiatedPair {
+    /// A 侧的导出层实例。
+    pub fn core_a(&self) -> std::sync::Arc<Core> {
+        core_of(&self.ctx_a)
+    }
+
+    /// B 侧的导出层实例。
+    pub fn core_b(&self) -> std::sync::Arc<Core> {
+        core_of(&self.ctx_b)
+    }
+
+    /// 两端派生的 AES 密钥是否一致。
+    pub fn keys_agree(&self) -> bool {
+        self.key_a.aes_key_b64 == self.key_b.aes_key_b64
+    }
+}
+
+/// 建立一对上下文并完成一次完整的 ECDH 协商。
+pub fn negotiate_pair() -> NegotiatedPair {
+    let ctx_a = create_ctx();
+    let ctx_b = create_ctx();
+    let a = core_of(&ctx_a);
+    let b = core_of(&ctx_b);
+    a.ecdh_generate_keypair().unwrap();
+    b.ecdh_generate_keypair().unwrap();
+    let pub_a = a.ecdh_get_public_key().unwrap().unwrap();
+    let pub_b = b.ecdh_get_public_key().unwrap().unwrap();
+    assert!(a.ecdh_derive_shared_secret("peer-b".into(), pub_b).unwrap());
+    assert!(b.ecdh_derive_shared_secret("peer-a".into(), pub_a).unwrap());
+    let key_a = a.export_device_key("peer-b".into()).unwrap().unwrap();
+    let key_b = b.export_device_key("peer-a".into()).unwrap().unwrap();
+    NegotiatedPair {
+        ctx_a,
+        ctx_b,
+        key_a,
+        key_b,
+    }
+}

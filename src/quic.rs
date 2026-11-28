@@ -7,8 +7,7 @@
 //!   走独立 stream，天然消除「单连接多线程并发处理」导致的乱序下发。
 //! - **身份由既有长期密钥承担**：TLS 证书由 `crypto::cert` 从 P-256 长期私钥派生，
 //!   配对流程（SPAKE2）与历史密钥均不变。
-//! - 应用层分帧：`[u16 header_len][header][u32 payload_len][payload]`，
-//!   与旧 TCP 帧语义对齐，便于上层处理逻辑复用。
+//! - 应用层分帧：`[u16 header_len][header][u32 payload_len][payload]`。
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

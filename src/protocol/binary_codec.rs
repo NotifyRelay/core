@@ -130,42 +130,6 @@ pub fn decode_handshake_frame(payload: &[u8]) -> Option<ProtoHandshake> {
     serde_json::from_slice(payload).ok()
 }
 
-// ==================== DATA 消息帧 ====================
-
-/// 编码 DATA 消息为二进制帧（payload 已加密），保留调用方给定的 wire header
-///
-/// `DATA_ICON_REQUEST` 与 `DATA_ICON_RESPONSE` 共用 `PACKAGE_INFO` 消息类型，
-/// 仅靠 msg_type 无法区分方向；此处把原始 header 写入负载，
-/// 使接收端能把图标响应派发为 `IconResponse` 而非 `IconRequest`。
-///
-/// 负载格式：`DATA_TYPE:uuid:coreVersion:pub_key:encrypted_data`。
-/// `coreVersion` 明文携带协议版本，接收端据此在解密前快速判定兼容性；
-/// 密文侧另有 AES-GCM AAD 绑定同一 `major.minor`（见 `crypto::aes::encrypt_with_aad`），
-/// 明文与密文双重约束，跨版本即便公钥正确也无法通信。
-pub fn encode_data_frame(
-    header: &str,
-    msg_type: u8,
-    local_uuid: &str,
-    local_pub_key: &str,
-    encrypted_payload: &str,
-) -> Vec<u8> {
-    // DATA 消息的 payload 格式: DATA_TYPE:uuid:coreVersion:pub_key:encrypted_data
-    let data_payload = format!(
-        "{}:{}:{}:{}:{}",
-        header,
-        local_uuid,
-        super::version::CORE_VERSION,
-        local_pub_key,
-        encrypted_payload
-    );
-    let mut frame = Vec::with_capacity(5 + data_payload.len());
-    frame.push(msg_type);
-    let len = data_payload.len() as u32;
-    frame.extend_from_slice(&len.to_le_bytes());
-    frame.extend_from_slice(data_payload.as_bytes());
-    frame
-}
-
 // ==================== 心跳帧 ====================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

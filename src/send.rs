@@ -26,7 +26,7 @@ pub(crate) fn transport_handle(ctx: &SafeContext) -> Option<Arc<quic::QuicTransp
 
 /// 通过已建立的会话发送一条「header + 明文」消息（QUIC 承载，加密由 TLS 1.3 负责）。
 ///
-/// 这是全仓唯一的出站入口：旧 TCP 帧（含 AES-GCM 密文）已随传输层切换废弃。
+/// 这是全仓唯一的出站入口。
 pub(crate) fn send_via_quic(ctx: &SafeContext, uuid: &str, header: &str, plaintext: &str) -> bool {
     let Some(transport) = transport_handle(ctx) else {
         log::warn!(
@@ -217,7 +217,7 @@ pub fn send_pairing_init(
     };
 
     // 配对发起方读到的响应无会话 uuid 可比对
-    crate::processing::process_frame(ctx, None, MessageType::PAIRING_RESP, &resp.1);
+    crate::processing::process_control_frame(ctx, None, MessageType::PAIRING_RESP, &resp.1);
 
     let (ks, peer_lt_pub) = {
         let Ok(mut g) = ctx.lock() else {

@@ -1162,7 +1162,7 @@ mod ctx_tests {
         assert_eq!(queue.pending_count(), 4);
     }
 
-    /// 传输层未启动时 try_send 必须报告离线（不再回落旧 TCP）。
+    /// 传输层未启动时 try_send 必须报告离线。
     #[test]
     fn try_send_reports_offline_without_transport() {
         let ctx = create_ctx();

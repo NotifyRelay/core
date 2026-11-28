@@ -310,20 +310,21 @@ fn test_parse_notif_basic() {
 }
 
 #[test]
-fn test_parse_notif_missing_fields_default() {
-    let v = api::parse_notification_inbound(r#"{}"#.into()).unwrap();
-    assert!(v.package_name.is_none(), "缺失 packageName 应为 none");
-    assert!(v.app_name.is_none(), "缺失 appName 应为 none");
-    assert!(v.title.is_none(), "缺失 title 应为 none");
-    assert!(v.text.is_none(), "缺失 text 应为 none");
-    assert_eq!(v.time, 0);
-}
-
-#[test]
 fn test_parse_notif_missing_time_defaults_zero() {
     let v = api::parse_notification_inbound(r#"{"packageName":"com.test","title":"t1"}"#.into())
         .unwrap();
     assert_eq!(v.time, 0, "缺失 time 应为 0（平台自行替换为当前时间）");
+}
+
+#[test]
+fn test_parse_notif_missing_fields_default() {
+    // 空报文：可空字段全部缺省，时刻归零由平台替换
+    let v = api::parse_notification_inbound(r#"{}"#.into()).unwrap();
+    assert!(
+        v.package_name.is_none() && v.app_name.is_none() && v.title.is_none() && v.text.is_none(),
+        "缺失字段应为 none"
+    );
+    assert_eq!(v.time, 0);
 }
 
 #[test]
@@ -495,16 +496,20 @@ fn test_parse_media_cover_image_pure_passthrough() {
 
 #[test]
 fn test_parse_media_missing_fields_default() {
+    // 空报文：可空字段全部缺省、播放态为真、时序字段归零
     let v = api::parse_media_inbound(r#"{}"#.into()).unwrap();
-    assert!(v.media_type.is_none(), "缺失 mediaType 应为 none");
-    assert!(v.package_name.is_none(), "缺失 packageName 应为 none");
-    assert!(v.app_name.is_none(), "缺失 appName 应为 none");
-    assert!(v.title.is_none(), "缺失 title 应为 none");
-    assert!(v.text.is_none(), "缺失 text 应为 none");
-    assert!(v.cover_image.is_none(), "缺失 coverImage 应为 none");
+    assert!(
+        v.media_type.is_none()
+            && v.package_name.is_none()
+            && v.app_name.is_none()
+            && v.title.is_none()
+            && v.text.is_none()
+            && v.cover_image.is_none(),
+        "缺失字段应为 none"
+    );
     assert!(v.is_playing);
     assert!(!v.is_end);
-    assert_eq!(v.time, 0);
+    assert_eq!((v.time, v.timer_type, v.timer_when), (0, 0, 0));
 }
 
 #[test]

@@ -275,7 +275,7 @@ use crate::SafeContext;
 ///
 /// 函数名沿用历史命名以保持调用方不变；实现已切换为 QUIC：
 /// - 证书由本机长期 P-256 私钥派生（`crypto::cert`），历史配对无需重来；
-/// - 入站帧解码后交给 `processing::process_frame`，与旧 TCP 路径语义一致；
+/// - 入站帧交给 `processing::process_header_frame`，由它按 wire header 分流；
 /// - 无可用证书（尚未生成密钥对）时直接失败，由平台端先 `nrc_ecdh_generate_keypair`。
 pub fn start_transport_server(ctx_ptr: usize, port: u16) -> i32 {
     if ctx_ptr == 0 {
@@ -353,7 +353,7 @@ pub fn start_transport_server(ctx_ptr: usize, port: u16) -> i32 {
         }
     });
 
-    // 入站帧：直接交给既有的帧处理入口，保持与旧 TCP 路径一致
+    // 入站帧：交给统一入口，由它按 wire header 分流
     let on_frame_cb = Arc::new(move |uuid: String, header: String, payload: Vec<u8>| {
         let ctx = unsafe { &*(ctx_ptr as *const SafeContext) };
         crate::processing::process_header_frame(ctx, Some(&uuid), &header, &payload);

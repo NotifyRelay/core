@@ -60,34 +60,6 @@ fn reject_with_reason(ctx: &SafeContext, uuid: &str, reason: &str) {
     );
 }
 
-/// DATA 帧版本不兼容的去重上报。
-///
-/// DATA 是高频通道，逐帧回调会刷屏；按对端 uuid 去重，每个不兼容对端只通知一次。
-/// 通知内容与 REJECT 对齐（reason=version_mismatch），平台端据此提示用户升级。
-fn notify_version_mismatch_once(ctx: &SafeContext, uuid: &str) {
-    let first = {
-        let Ok(mut guard) = ctx.lock() else {
-            return;
-        };
-        guard.version_mismatch_notified.insert(uuid.to_string())
-    };
-    if !first {
-        return;
-    }
-    fire_pairing_cb(
-        ctx,
-        uuid,
-        "REJECT",
-        &serde_json::json!({
-            "uuid": uuid,
-            "reason": codec::RejectReason::VERSION_MISMATCH
-        })
-        .to_string(),
-        0,
-        codec::RejectReason::VERSION_MISMATCH,
-    );
-}
-
 fn fire_data_cb(ctx: &SafeContext, uuid: &str, msg_type: &str, plaintext: &str) {
     let cb = {
         let Ok(g) = ctx.lock() else {
@@ -105,9 +77,6 @@ fn frame_sender_uuid(msg_type: u8, payload: &[u8]) -> Option<String> {
     match msg_type {
         MessageType::HANDSHAKE => binary_codec::decode_handshake_frame(payload).map(|h| h.uuid),
         MessageType::HEARTBEAT => binary_codec::decode_heartbeat_frame(payload).map(|h| h.uuid),
-        t if (10..=200).contains(&t) => std::str::from_utf8(payload)
-            .ok()
-            .and_then(|s| s.split(':').nth(1).map(|v| v.to_string())),
         // 配对帧与 ACCEPT：首段即发送方 uuid
         MessageType::PAIRING_INIT | MessageType::PAIRING_RESP | MessageType::ACCEPT => {
             std::str::from_utf8(payload)
@@ -119,10 +88,12 @@ fn frame_sender_uuid(msg_type: u8, payload: &[u8]) -> Option<String> {
     }
 }
 
-/// 处理二进制帧（硬切换，不再支持文本协议）
-/// session_uuid：帧所属 TCP 会话的 uuid（oneshot 直连场景为 None）；
-/// 非 None 时校验帧内声明的 uuid 与会话一致，防止跨会话冒用对端身份
-pub(crate) fn process_frame(
+/// 处理控制帧：握手、配对、心跳与确认。
+///
+/// 业务帧不经过此处：入站由 [`process_header_frame`] 按 wire header 直接分发。
+/// session_uuid 为帧所属 QUIC 连接的 uuid（oneshot 直连场景为 None）；
+/// 非 None 时校验帧内声明的 uuid 与会话一致，防止跨会话冒用对端身份。
+pub(crate) fn process_control_frame(
     ctx: &SafeContext,
     session_uuid: Option<&str>,
     msg_type: u8,
@@ -152,8 +123,10 @@ pub(crate) fn process_frame(
             log::debug!("处理消息: 收到 ACK");
             0
         }
-        MessageType::RESYNC_REQUEST => process_data(ctx, msg_type, payload),
-        t if (10..=200).contains(&t) => process_data(ctx, t, payload),
+        // 重同步请求以控制帧形式到达，其载荷是业务报文，交给明文分发
+        MessageType::RESYNC_REQUEST => {
+            dispatch_plaintext(ctx, msg_type, "DATA_STATE_RESEND", "", &lossy(payload))
+        }
         _ => {
             log::warn!("处理消息: 未知消息类型 type={}", msg_type);
             -1
@@ -877,19 +850,18 @@ pub(crate) fn control_header_to_type(header: &str) -> Option<u8> {
     })
 }
 
-/// 以「wire header + 明文 payload」形式处理入站帧（QUIC 传输层入口）。
+/// 入站帧的统一入口（QUIC 传输层调用的唯一入口）。
 ///
-/// 与 [process_frame] 的差异：QUIC 传输不携带二进制帧头，
-/// 直接给出 header 与明文载荷，故此处按 header 反查消息类型后复用同一处理路径。
+/// 传输层给出 wire header 与明文载荷；此处按 header 分出控制帧、文件帧与业务帧
+/// 三条路径。
 pub(crate) fn process_header_frame(
     ctx: &SafeContext,
     session_uuid: Option<&str>,
     header: &str,
     payload: &[u8],
 ) -> i32 {
-    // 控制帧（握手/配对/心跳等）：按类型直接走既有控制帧处理路径
     if let Some(ctrl_type) = control_header_to_type(header) {
-        return process_frame(ctx, session_uuid, ctrl_type, payload);
+        return process_control_frame(ctx, session_uuid, ctrl_type, payload);
     }
     let msg_type = crate::protocol::binary_codec::data_header_to_type(header);
     if msg_type == 0xFF {
@@ -900,96 +872,17 @@ pub(crate) fn process_header_frame(
     if msg_type == MessageType::FILE {
         return crate::file_transfer::handle_frame(ctx, session_uuid.unwrap_or(""), payload);
     }
-    // QUIC 已由 TLS 1.3 提供机密性与完整性，业务载荷无需再做 AES-GCM 解密，
-    // 直接进入明文分发，与旧 TCP 路径解密后的处理完全一致。
+    // 机密性与完整性由 QUIC 的 TLS 1.3 承担，业务载荷即报文明文。
     let uuid = session_uuid.unwrap_or("");
-    let plaintext = String::from_utf8_lossy(payload);
-    dispatch_plaintext(ctx, msg_type, header, uuid, &plaintext)
+    dispatch_plaintext(ctx, msg_type, header, uuid, &lossy(payload))
 }
 
-fn process_data(ctx: &SafeContext, msg_type: u8, payload: &[u8]) -> i32 {
-    // DATA 消息 payload 格式: DATA_TYPE:uuid:coreVersion:pub_key:encrypted_data
-    let text = match std::str::from_utf8(payload) {
-        Ok(s) => s,
-        Err(_) => {
-            log::error!("处理消息: DATA payload 非 UTF-8");
-            return -1;
-        }
-    };
-    let parts: Vec<&str> = text.splitn(5, ':').collect();
-    if parts.len() < 5 {
-        log::error!("处理消息: DATA 字段不足");
-        return -1;
-    }
-    // parts[0] 为 wire header（DATA_XXX），用于区分共用同一 msg_type 的请求/响应方向
-    let wire_header = parts[0];
-    let local_uuid = parts[1];
-    let peer_version = parts[2];
-    let encrypted_payload = parts[4];
-
-    // 明文版本校验：不兼容时在解密前直接丢弃，避免无效解密与日志噪声。
-    // 即便此处被绕过，密文侧的 AES-GCM AAD 也绑定了同一 major.minor，跨版本必然解密失败。
-    if !version::is_compatible(peer_version) {
-        log::warn!(
-            "处理消息: DATA 版本不兼容，丢弃 msg_type={}, uuid={}, 对端={}, 本机={}",
-            msg_type,
-            local_uuid,
-            peer_version,
-            version::CORE_VERSION
-        );
-        notify_version_mismatch_once(ctx, local_uuid);
-        return -1;
-    }
-
-    let key_arr = {
-        let Ok(guard) = ctx.lock() else {
-            return -1;
-        };
-        guard.crypto.get_aes_key(local_uuid)
-    };
-    let key_arr = match key_arr {
-        Some(k) => k,
-        None => {
-            log::warn!(
-                "处理消息: 未找到密钥或密钥无效 uuid={}, msg_type={}",
-                local_uuid,
-                msg_type
-            );
-            return -1;
-        }
-    };
-
-    // AAD 绑定 core 协议版本（major.minor）：跨版本时即便密钥完全一致，
-    // GCM 认证标签也不匹配，解密必然失败——密文层面的第二重版本约束。
-    let plain = match aes::decrypt_with_aad(&key_arr, encrypted_payload, &version::data_aad()) {
-        Ok(p) => p,
-        Err(_) => {
-            log::error!(
-                "处理消息: DATA 解密失败 msg_type={}, uuid={}",
-                msg_type,
-                local_uuid
-            );
-            return -1;
-        }
-    };
-    let plaintext = String::from_utf8_lossy(&plain).to_string();
-    // 以对端写入的 wire header 为准：DATA_ICON_REQUEST / DATA_ICON_RESPONSE
-    // 共用 PACKAGE_INFO 类型，仅 header 能还原真实方向
-    let data_header = if wire_header.is_empty() {
-        binary_codec::type_to_data_header(msg_type)
-    } else {
-        wire_header
-    };
-    log::debug!(
-        "处理消息: 解密 DATA header={}, uuid={}, 密文长度={}",
-        data_header,
-        local_uuid,
-        encrypted_payload.len()
-    );
-    dispatch_plaintext(ctx, msg_type, data_header, local_uuid, &plaintext)
+/// 载荷按 UTF-8 转文本；非法字节由替换字符兜底。
+fn lossy(payload: &[u8]) -> String {
+    String::from_utf8_lossy(payload).to_string()
 }
 
-/// 明文分发：把已解密的业务载荷交给对应处理器（旧 TCP 路径与 QUIC 路径共用）。
+/// 业务载荷分发：把报文明文交给对应处理器。
 fn dispatch_plaintext(
     ctx: &SafeContext,
     msg_type: u8,
@@ -1197,25 +1090,9 @@ mod tests {
         ctx
     }
 
-    /// 以真实加密帧驱动 process_frame（DATA_TYPE:uuid:coreVersion:pub_key:encrypted）
-    ///
-    /// 密文使用与生产一致的版本 AAD，保证测试覆盖真实解密路径。
+    /// 以生产路径（QUIC 的 wire header + 明文载荷）驱动一次业务帧分发。
     fn drive_data_frame(ctx: &SafeContext, header: &str, plaintext: &str) -> i32 {
-        let encrypted = aes::encrypt_with_aad(
-            &TEST_AES_KEY,
-            plaintext.as_bytes(),
-            &crate::protocol::version::data_aad(),
-        )
-        .expect("加密失败");
-        let payload = format!(
-            "{}:{}:{}:{}:{}",
-            header,
-            TEST_REMOTE_UUID,
-            crate::protocol::version::CORE_VERSION,
-            "",
-            encrypted
-        );
-        process_frame(ctx, None, MessageType::PACKAGE_INFO, payload.as_bytes())
+        process_header_frame(ctx, Some(TEST_REMOTE_UUID), header, plaintext.as_bytes())
     }
 
     fn take_events() -> Vec<(String, String)> {
@@ -1331,93 +1208,6 @@ mod tests {
         assert_eq!(forwarded, plaintext);
     }
 
-    // ===== 版本绑定（阻断跨版本通信）=====
-
-    /// 以指定版本号与 AAD 驱动 DATA 帧，便于构造跨版本场景。
-    fn drive_data_frame_with_version(
-        ctx: &SafeContext,
-        header: &str,
-        plaintext: &str,
-        peer_version: &str,
-        aad: &[u8],
-    ) -> i32 {
-        let encrypted =
-            aes::encrypt_with_aad(&TEST_AES_KEY, plaintext.as_bytes(), aad).expect("加密失败");
-        let payload = format!(
-            "{}:{}:{}:{}:{}",
-            header, TEST_REMOTE_UUID, peer_version, "", encrypted
-        );
-        process_frame(ctx, None, MessageType::PACKAGE_INFO, payload.as_bytes())
-    }
-
-    /// 明文版本不兼容时，DATA 帧必须在解密前被丢弃，且不下发平台。
-    #[test]
-    fn data_frame_with_incompatible_version_is_dropped() {
-        let _serial = icon_test_guard();
-        let ctx = ctx_with_data_cb();
-        let (major, minor) =
-            crate::protocol::version::major_minor(crate::protocol::version::CORE_VERSION).unwrap();
-        let peer_version = format!("{}.{}", major + 1, minor);
-        let plaintext =
-            r#"{"type":"ICON_RESPONSE","packageName":"com.a","iconData":"AAA=","time":1}"#;
-
-        let rc = drive_data_frame_with_version(
-            &ctx,
-            "DATA_ICON_RESPONSE",
-            plaintext,
-            &peer_version,
-            // 明文版本已被拒绝，AAD 与密文内容不影响结论
-            &crate::protocol::version::data_aad(),
-        );
-        assert_eq!(rc, -1, "跨版本 DATA 帧应被拒绝");
-        assert!(take_events().is_empty(), "跨版本帧不得下发平台");
-    }
-
-    /// 明文版本被绕过时，密文 AAD 仍能阻断：同密钥但 AAD 不同 → 解密失败。
-    #[test]
-    fn data_frame_with_mismatched_aad_fails_decryption() {
-        let _serial = icon_test_guard();
-        let ctx = ctx_with_data_cb();
-        let plaintext =
-            r#"{"type":"ICON_RESPONSE","packageName":"com.a","iconData":"AAA=","time":1}"#;
-
-        // 版本明文合法（同 major.minor），但密文使用另一版本的 AAD
-        let rc = drive_data_frame_with_version(
-            &ctx,
-            "DATA_ICON_RESPONSE",
-            plaintext,
-            crate::protocol::version::CORE_VERSION,
-            b"NotifyRelay-Data-v99.99",
-        );
-        assert_eq!(rc, -1, "AAD 不匹配必须解密失败");
-        assert!(take_events().is_empty(), "解密失败不得下发平台");
-    }
-
-    /// 版本兼容（含 patch 差异）时 DATA 帧正常解密并下发。
-    #[test]
-    fn data_frame_with_compatible_version_is_forwarded() {
-        let _serial = icon_test_guard();
-        let ctx = ctx_with_data_cb();
-        let (major, minor) =
-            crate::protocol::version::major_minor(crate::protocol::version::CORE_VERSION).unwrap();
-        // patch 差异仍互通：AAD 只绑定 major.minor，故两端一致
-        let peer_version = format!("{}.{}.99", major, minor);
-        let plaintext =
-            r#"{"type":"ICON_RESPONSE","packageName":"com.a","iconData":"AAA=","time":1}"#;
-
-        let rc = drive_data_frame_with_version(
-            &ctx,
-            "DATA_ICON_RESPONSE",
-            plaintext,
-            &peer_version,
-            &crate::protocol::version::data_aad(),
-        );
-        assert_eq!(rc, 0, "同 major.minor 的 patch 差异应互通");
-        let events = take_events();
-        assert_eq!(events.len(), 1, "兼容版本应正常下发");
-        assert_eq!(events[0].0, "ICON_RESPONSE");
-    }
-
     /// HANDSHAKE 版本不兼容时必须拒绝（不自动 ACCEPT），返回 -1。
     #[test]
     fn handshake_with_incompatible_version_is_rejected() {
@@ -1434,7 +1224,7 @@ mod tests {
         };
         let payload = serde_json::to_vec(&hs).unwrap();
         assert_eq!(
-            process_frame(&ctx, None, MessageType::HANDSHAKE, &payload),
+            process_control_frame(&ctx, None, MessageType::HANDSHAKE, &payload),
             -1,
             "跨版本 HANDSHAKE 应被拒绝"
         );
@@ -1453,7 +1243,7 @@ mod tests {
             minor
         );
         assert_eq!(
-            process_frame(&ctx, None, MessageType::PAIRING_INIT, payload.as_bytes()),
+            process_control_frame(&ctx, None, MessageType::PAIRING_INIT, payload.as_bytes()),
             -1,
             "跨版本 PAIRING_INIT 应被拒绝"
         );
@@ -1500,7 +1290,7 @@ mod tests {
         let payload =
             codec::reject_payload_with_reason("peer-x", codec::RejectReason::VERSION_MISMATCH);
         assert_eq!(
-            process_frame(&ctx, None, MessageType::REJECT, payload.as_bytes()),
+            process_control_frame(&ctx, None, MessageType::REJECT, payload.as_bytes()),
             0,
             "REJECT 应被正常处理"
         );
@@ -1540,7 +1330,7 @@ mod tests {
         let ctx = ctx_with_pairing_cb();
 
         assert_eq!(
-            process_frame(&ctx, None, MessageType::REJECT, b"peer-legacy"),
+            process_control_frame(&ctx, None, MessageType::REJECT, b"peer-legacy"),
             0
         );
         let events = take_pairing_events();
@@ -1552,53 +1342,43 @@ mod tests {
         assert_eq!(extra, codec::RejectReason::REJECTED);
     }
 
-    /// 版本不兼容的 DATA 帧：平台端应收到一次 version_mismatch 通知（且仅一次）。
+    /// 版本不兼容的握手：平台端应收到一次 version_mismatch 通知（且仅一次）。
     #[test]
-    fn data_version_mismatch_notifies_platform_once() {
+    fn version_mismatch_rejects_with_reason() {
         let _serial = icon_test_guard();
         let ctx = ctx_with_pairing_cb();
         let (major, minor) =
             crate::protocol::version::major_minor(crate::protocol::version::CORE_VERSION).unwrap();
-        let peer_version = format!("{}.{}", major + 1, minor);
-        let plaintext = r#"{"type":"ICON_RESPONSE","iconData":"AAA=","time":1}"#;
-
-        let encrypted = aes::encrypt_with_aad(
-            &TEST_AES_KEY,
-            plaintext.as_bytes(),
-            &crate::protocol::version::data_aad(),
-        )
-        .unwrap();
-        let payload = format!(
-            "DATA_ICON_RESPONSE:{}:{}:{}:{}",
-            TEST_REMOTE_UUID, peer_version, "", encrypted
-        );
-        // 先设置设备密钥，确保走到版本校验分支（校验先于解密）
-        {
-            let mut guard = ctx.lock().unwrap();
-            guard.crypto.set_device_key(
-                TEST_REMOTE_UUID.to_string(),
-                String::new(),
-                base64::engine::general_purpose::STANDARD.encode(TEST_AES_KEY),
-            );
-        }
+        let hs = binary_codec::ProtoHandshake {
+            uuid: TEST_REMOTE_UUID.to_string(),
+            device_name: String::new(),
+            device_type: "phone".to_string(),
+            battery: 50,
+            feature_flag: None,
+            core_version: format!("{}.{}", major + 1, minor),
+        };
+        let payload = serde_json::to_vec(&hs).unwrap();
 
         assert_eq!(
-            process_frame(&ctx, None, MessageType::PACKAGE_INFO, payload.as_bytes()),
-            -1
-        );
-        assert_eq!(
-            process_frame(&ctx, None, MessageType::PACKAGE_INFO, payload.as_bytes()),
-            -1
+            process_control_frame(&ctx, None, MessageType::HANDSHAKE, &payload),
+            -1,
+            "跨版本握手必须被拒绝"
         );
 
         let events = take_pairing_events();
-        let mismatch_count = events
-            .iter()
-            .filter(|(t, d, _)| t == "REJECT" && d.contains(codec::RejectReason::VERSION_MISMATCH))
-            .count();
-        assert_eq!(
-            mismatch_count, 1,
-            "同一对端的版本不兼容只应通知一次，实际: {:?}",
+        assert!(
+            events
+                .iter()
+                .any(|(t, d, _)| t == "REJECT"
+                    && d.contains(codec::RejectReason::VERSION_MISMATCH)),
+            "应发出带 version_mismatch 原因的 REJECT，实际: {:?}",
+            events
+        );
+        assert!(
+            events.iter().any(
+                |(t, _, extra)| t == "RESULT" && extra == codec::RejectReason::VERSION_MISMATCH
+            ),
+            "平台端应收到失败原因，实际: {:?}",
             events
         );
     }

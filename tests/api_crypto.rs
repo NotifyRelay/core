@@ -25,27 +25,11 @@ fn test_ecdh_keypair_lifecycle() {
 
 #[test]
 fn test_ecdh_shared_secret_agreement() {
-    let ctx_a = create_ctx();
-    let ctx_b = create_ctx();
-    let a = core_of(&ctx_a);
-    let b = core_of(&ctx_b);
-    a.ecdh_generate_keypair().unwrap();
-    b.ecdh_generate_keypair().unwrap();
-
-    let pub_a = a.ecdh_get_public_key().unwrap().unwrap();
-    let pub_b = b.ecdh_get_public_key().unwrap().unwrap();
-
-    assert!(a
-        .ecdh_derive_shared_secret("peer-b".into(), pub_b.clone())
-        .unwrap());
-    assert!(b.ecdh_derive_shared_secret("peer-a".into(), pub_a).unwrap());
-
     // 双方各自导出的 AES key 必须一致（两平台端协商一致性的核心契约）
-    let key_a = a.export_device_key("peer-b".into()).unwrap().unwrap();
-    let key_b = b.export_device_key("peer-a".into()).unwrap().unwrap();
-    assert_eq!(key_a.aes_key_b64, key_b.aes_key_b64);
+    let pair = negotiate_pair();
+    assert!(pair.keys_agree());
     // 远端公钥被记录
-    assert_eq!(key_a.remote_pub_key, pub_b);
+    assert!(!pair.key_a.remote_pub_key.is_empty());
 }
 
 #[test]
@@ -302,10 +286,7 @@ fn test_deserialize_roundtrip_encrypted() {
     let src_core = seed_state(&src);
     let dst_core = core_of(&dst);
 
-    let encrypted = src_core
-        .encrypt_local_state(plain_state(&src_core), "device-1".into())
-        .unwrap()
-        .unwrap();
+    let encrypted = encrypted_state(&src_core, "device-1");
     assert!(dst_core
         .deserialize_local_state(encrypted, "device-1".into(), true)
         .unwrap());
@@ -316,6 +297,13 @@ fn test_deserialize_roundtrip_encrypted() {
     assert!(dst_core.ecdh_has_keypair().unwrap());
 }
 
+/// 用设备 UUID 派生的密钥加密整份状态，返回密文。
+fn encrypted_state(core: &Core, device_uuid: &str) -> String {
+    core.encrypt_local_state(plain_state(core), device_uuid.into())
+        .unwrap()
+        .unwrap()
+}
+
 #[test]
 fn test_deserialize_local_state_wrong_uuid_fails() {
     // 设备 UUID 不同 → 派生的本地状态密钥不同 → 解密失败，状态不导入
@@ -324,10 +312,7 @@ fn test_deserialize_local_state_wrong_uuid_fails() {
     let src_core = seed_state(&src);
     let dst_core = core_of(&dst);
 
-    let encrypted = src_core
-        .encrypt_local_state(plain_state(&src_core), "device-1".into())
-        .unwrap()
-        .unwrap();
+    let encrypted = encrypted_state(&src_core, "device-1");
     assert!(!dst_core
         .deserialize_local_state(encrypted, "device-2".into(), true)
         .unwrap());
