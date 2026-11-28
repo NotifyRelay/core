@@ -526,6 +526,7 @@ fn offer(
     let serve_handle = handle.clone();
     let serve_transfer = transfer_id.clone();
     let serve_target = target.to_string();
+    let serve_kind = kind.to_string();
     std::thread::Builder::new()
         .name("file-serve".to_string())
         .spawn(move || {
@@ -536,6 +537,7 @@ fn offer(
                 &serve_transfer,
                 &serve_target,
                 xid,
+                &serve_kind,
                 total,
             );
         })
@@ -545,6 +547,7 @@ fn offer(
         "ok": true,
         "xid": xid,
         "transferId": transfer_id,
+        "kind": kind,
         "archive": archive,
         "total": total,
     })
@@ -583,6 +586,7 @@ fn serve_outbound(
     transfer_id: &str,
     peer: &str,
     xid: u32,
+    kind: &str,
     total: u64,
 ) {
     let mut sent: u64 = 0;
@@ -590,12 +594,30 @@ fn serve_outbound(
         let frame = match stream.read_frame(FRAME_TIMEOUT) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
-                fail_outbound(inner, handle, transfer_id, peer, xid, "timeout", total);
+                fail_outbound(
+                    inner,
+                    handle,
+                    transfer_id,
+                    peer,
+                    xid,
+                    kind,
+                    "timeout",
+                    total,
+                );
                 break;
             }
             Err(e) => {
                 log::warn!("文件通道: 读取对端请求失败: {e}");
-                fail_outbound(inner, handle, transfer_id, peer, xid, "peer_offline", total);
+                fail_outbound(
+                    inner,
+                    handle,
+                    transfer_id,
+                    peer,
+                    xid,
+                    kind,
+                    "peer_offline",
+                    total,
+                );
                 break;
             }
         };
@@ -612,14 +634,32 @@ fn serve_outbound(
                     read_u32(&payload, &mut pos),
                 );
                 let (Some(file_index), Some(position), Some(length)) = parsed else {
-                    fail_outbound(inner, handle, transfer_id, peer, xid, "bad_chunk", total);
+                    fail_outbound(
+                        inner,
+                        handle,
+                        transfer_id,
+                        peer,
+                        xid,
+                        kind,
+                        "bad_chunk",
+                        total,
+                    );
                     break;
                 };
                 let Some(outbound) = lookup_outbound(inner, xid) else {
                     break;
                 };
                 let Some(file) = outbound.files.get(file_index as usize) else {
-                    fail_outbound(inner, handle, transfer_id, peer, xid, "bad_chunk", total);
+                    fail_outbound(
+                        inner,
+                        handle,
+                        transfer_id,
+                        peer,
+                        xid,
+                        kind,
+                        "bad_chunk",
+                        total,
+                    );
                     break;
                 };
                 let capped = length.min(CHUNK_SIZE);
@@ -627,14 +667,32 @@ fn serve_outbound(
                 let want = u64::from(capped).min(remaining);
                 let mut data = vec![0u8; want as usize];
                 if !read_at(&file.path, position, &mut data) {
-                    fail_outbound(inner, handle, transfer_id, peer, xid, "internal", total);
+                    fail_outbound(
+                        inner,
+                        handle,
+                        transfer_id,
+                        peer,
+                        xid,
+                        kind,
+                        "internal",
+                        total,
+                    );
                     break;
                 }
                 let eof = position + want >= file.meta.size;
                 let chunk = encode_chunk(file_index, position, &data, eof);
                 if let Err(e) = stream.write_frame(WIRE_HEADER, &chunk) {
                     log::warn!("文件通道: 发送分块失败: {e}");
-                    fail_outbound(inner, handle, transfer_id, peer, xid, "peer_offline", total);
+                    fail_outbound(
+                        inner,
+                        handle,
+                        transfer_id,
+                        peer,
+                        xid,
+                        kind,
+                        "peer_offline",
+                        total,
+                    );
                     break;
                 }
                 sent = sent.saturating_add(want);
@@ -664,7 +722,7 @@ fn serve_outbound(
                     &serde_json::json!({
                         "xid": xid,
                         "transferId": transfer_id,
-                        "kind": "file",
+                        "kind": kind,
                         "peer": peer,
                         "done": total,
                         "total": total,
@@ -683,7 +741,7 @@ fn serve_outbound(
                     &serde_json::json!({
                         "xid": xid,
                         "transferId": transfer_id,
-                        "kind": "file",
+                        "kind": kind,
                         "peer": peer,
                         "errorCode": reason::code(reason_code),
                     })
@@ -731,6 +789,7 @@ fn fail_outbound(
     transfer_id: &str,
     peer: &str,
     xid: u32,
+    kind: &str,
     code: &str,
     total: u64,
 ) {
@@ -741,7 +800,7 @@ fn fail_outbound(
         &serde_json::json!({
             "xid": xid,
             "transferId": transfer_id,
-            "kind": "file",
+            "kind": kind,
             "peer": peer,
             "errorCode": code,
             "total": total,
@@ -921,10 +980,33 @@ fn handle_offer(ctx: &SafeContext, peer: &str, payload: &[u8]) -> i32 {
     };
     let handle = FileChannelHandle::new(ctx_ptr_of(ctx));
 
+    // 先分配 xid：此后任何拒绝都要带上它，否则平台侧无法把失败落到传输列表
+    let xid = ctx
+        .lock()
+        .map(|g| {
+            g.file_transfer
+                .inner()
+                .next_xid
+                .fetch_add(1, Ordering::Relaxed)
+        })
+        .unwrap_or(0);
+
     if entries.is_empty() {
         if let Some(writer) = writer.as_ref() {
             let _ = writer.write_frame(WIRE_HEADER, &encode_accept(false, reason::INTERNAL));
         }
+        emit(
+            &handle,
+            peer,
+            "failed",
+            &serde_json::json!({
+                "xid": xid,
+                "kind": kind,
+                "peer": peer,
+                "errorCode": "internal",
+            })
+            .to_string(),
+        );
         return -1;
     }
     if download_dir.is_empty() {
@@ -936,6 +1018,7 @@ fn handle_offer(ctx: &SafeContext, peer: &str, payload: &[u8]) -> i32 {
             peer,
             "failed",
             &serde_json::json!({
+                "xid": xid,
                 "kind": kind,
                 "peer": peer,
                 "errorCode": "no_download_dir",
@@ -946,12 +1029,36 @@ fn handle_offer(ctx: &SafeContext, peer: &str, payload: &[u8]) -> i32 {
     }
     let Some(writer) = writer else {
         log::warn!("文件通道: 未找到入站流写侧，无法回 ACCEPT");
+        emit(
+            &handle,
+            peer,
+            "failed",
+            &serde_json::json!({
+                "xid": xid,
+                "kind": kind,
+                "peer": peer,
+                "errorCode": "peer_offline",
+            })
+            .to_string(),
+        );
         return -1;
     };
 
     let dir = PathBuf::from(&download_dir);
     if fs::create_dir_all(&dir).is_err() {
         let _ = writer.write_frame(WIRE_HEADER, &encode_accept(false, reason::WRITE_FAILED));
+        emit(
+            &handle,
+            peer,
+            "failed",
+            &serde_json::json!({
+                "xid": xid,
+                "kind": kind,
+                "peer": peer,
+                "errorCode": "write_failed",
+            })
+            .to_string(),
+        );
         return -1;
     }
     let files: Vec<RecvFile> = entries
@@ -978,18 +1085,21 @@ fn handle_offer(ctx: &SafeContext, peer: &str, payload: &[u8]) -> i32 {
             let _ = fs::remove_file(&file.part);
         }
         let _ = writer.write_frame(WIRE_HEADER, &encode_accept(false, reason::WRITE_FAILED));
+        emit(
+            &handle,
+            peer,
+            "failed",
+            &serde_json::json!({
+                "xid": xid,
+                "kind": kind,
+                "peer": peer,
+                "errorCode": "write_failed",
+            })
+            .to_string(),
+        );
         return -1;
     }
 
-    let xid = ctx
-        .lock()
-        .map(|g| {
-            g.file_transfer
-                .inner()
-                .next_xid
-                .fetch_add(1, Ordering::Relaxed)
-        })
-        .unwrap_or(0);
     let inbound = Arc::new(Inbound {
         xid,
         peer: peer.to_string(),
