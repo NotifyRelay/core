@@ -29,6 +29,18 @@ const MEDIA_KEY: &str = "media_global";
 /// 超级岛结束哨兵值，双端统一以此判定 isEnd。
 pub const TERMINATE_VALUE: &str = "__END__";
 
+/// 状态全量中的身份字段：内容不变，但接收端中途接入时只有差异包。
+///
+/// 差异包必须一并携带它们，否则合并出的全量缺包名与应用名，
+/// 平台按全量写历史时会把该条目归入「(未知应用)」。
+const IDENTITY_FIELDS: &[&str] = &[
+    "packageName",
+    "appName",
+    "featureIdOverride",
+    "time",
+    "isLocked",
+];
+
 fn sha256_hex(s: &str) -> String {
     use sha2::Digest;
     let h = sha2::Sha256::digest(s.as_bytes());
@@ -62,8 +74,20 @@ struct ReceiverState {
 /// 调用方需把该消息视为已消费（不得再走通用 on_data 下发）；
 /// 后者沿用既有兜底（返回 false 交给通用路径）。
 pub enum MergeOutcome {
-    /// 已合并为全量：`(feature_id, 全量json, is_end, need_full)`
-    Merged(String, String, bool, bool),
+    /// 已合并为全量。
+    Merged {
+        feature_id: String,
+        /// 合并后的全量 JSON。
+        full: String,
+        is_end: bool,
+        /// 无可用基线，已请求发送端重发 FULL。
+        need_full: bool,
+        /// 全量缺少身份字段（包名 / 应用名）。
+        ///
+        /// 只可能出现在旧版发送端的差异包里：收到时仍要展示，
+        /// 但它不是完整状态，平台不应据此写入历史，否则会留下「未知应用」条目。
+        missing_identity: bool,
+    },
     /// 过期包 / 乱序旧包：已被时间戳系统丢弃，调用方应视为已消费
     Dropped,
 }
@@ -346,9 +370,23 @@ impl StateMerge {
                 },
             );
         }
-        Some(MergeOutcome::Merged(
-            feature_id, new_full, is_end, need_full,
-        ))
+        // 旧版发送端的差异包不含身份字段：合并结果缺包名，只能用于展示。
+        let missing_identity = serde_json::from_str::<Value>(&new_full)
+            .ok()
+            .and_then(|v| {
+                v.get("packageName")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string)
+            })
+            .map(|p| p.trim().is_empty())
+            .unwrap_or(true);
+        Some(MergeOutcome::Merged {
+            feature_id,
+            full: new_full,
+            is_end,
+            need_full,
+            missing_identity,
+        })
     }
 
     /// 处理来自接收端的 ACK，清除对应发送会话的 pending。
@@ -760,6 +798,15 @@ fn pics_map(v: &Value) -> Map<String, Value> {
 /// 表现为播放态能同步而进度冻结。字段缺失时不写入，让接收端沿用旧值。
 fn diff_island(old: &Value, new: &Value) -> Value {
     let mut changes = Map::new();
+    // 身份字段：不随内容变化，但接收端可能中途接入而只有差异包。
+    // 缺了它们，合并出的全量就没有包名与应用名，平台按全量写历史时会归入「(未知应用)」。
+    for k in IDENTITY_FIELDS {
+        if let Some(v) = new.get(*k) {
+            if !v.is_null() {
+                changes.insert((*k).to_string(), v.clone());
+            }
+        }
+    }
     // 非 pics 字段：填入实际值（无论是否变化）
     for k in ["title", "text", "param_v2_raw", "coverUrl"] {
         let v = field_str(new, k);
@@ -804,6 +851,16 @@ fn diff_island(old: &Value, new: &Value) -> Value {
 fn merge_island(base: &Value, changes: &Value) -> String {
     let mut merged = base.clone();
     if let Value::Object(ref mut m) = merged {
+        // 身份字段：与 diff_island 对应，用于无基线时重建可展示的全量
+        for k in IDENTITY_FIELDS {
+            if let Some(v) = changes.get(*k) {
+                if v.is_null() {
+                    m.remove(*k);
+                } else {
+                    m.insert((*k).to_string(), v.clone());
+                }
+            }
+        }
         for k in ["title", "text", "param_v2_raw", "coverUrl"] {
             if let Some(v) = changes.get(k) {
                 if v.is_string() {
@@ -974,14 +1031,18 @@ pub fn handle_state_message(
         }
         return true;
     }
-    let (fid, full, is_end, need_full) = {
+    let (fid, full, is_end, need_full, missing_identity) = {
         let Ok(mut g) = ctx.lock() else {
             return false;
         };
         match g.state_merge.merge_incoming(uuid, is_media, plaintext) {
-            Some(MergeOutcome::Merged(fid, full, is_end, need_full)) => {
-                (fid, full, is_end, need_full)
-            }
+            Some(MergeOutcome::Merged {
+                feature_id,
+                full,
+                is_end,
+                need_full,
+                missing_identity,
+            }) => (feature_id, full, is_end, need_full, missing_identity),
             // 过期/乱序包已被时间戳系统丢弃：必须视为已消费，
             // 否则会落到通用 on_data 路径把过期状态下发给平台，丢弃形同虚设
             Some(MergeOutcome::Dropped) => return true,
@@ -993,7 +1054,17 @@ pub fn handle_state_message(
     // 使平台既有 SUPERISLAND / MEDIAPLAY 处理逻辑（按全量替换）保持不变。
     let wire_val: Value = serde_json::from_str(&full).unwrap_or(Value::Object(Map::new()));
     let wire_hash = sha256_hex(&full);
-    let wire = build_full_wire(&wire_val, &fid, &wire_hash, is_end);
+    let mut wire = build_full_wire(&wire_val, &fid, &wire_hash, is_end);
+    // 身份字段缺失的全量只能用于展示：标进 wire，平台据此跳过写历史，
+    // 避免旧版发送端的差异包在历史里留下缺包名的「未知应用」条目。
+    if missing_identity {
+        if let Ok(mut obj) = serde_json::from_str::<Value>(&wire) {
+            if let Value::Object(ref mut m) = obj {
+                m.insert("partialState".into(), json!(true));
+            }
+            wire = obj.to_string();
+        }
+    }
     let cb = {
         let Ok(g) = ctx.lock() else {
             return false;
@@ -1188,6 +1259,84 @@ mod tests {
         .to_string()
     }
 
+    /// 接收端中途接入、首包即差异包时，合并出的全量必须仍带包名。
+    ///
+    /// 差异包同时携带身份字段，因此接收端在无基线时也能给出可展示的全量；
+    /// 缺了它，平台按全量写历史会把该条目归入「(未知应用)」。
+    #[test]
+    fn baseline_less_delta_keeps_package_identity() {
+        let q = SenderQueue::new();
+        let mut sender = StateMerge::new();
+        // 发送端先建立会话，第二次推送走差异包
+        assert!(sender.push_state(&q, "devA", false, &si_full("t1", "c1"), false, false));
+        q.test_drain_plaintexts();
+        assert!(sender.push_state(&q, "devA", false, &si_full("t2", "c2"), false, false));
+        let delta = q.test_drain_plaintexts();
+        assert_eq!(delta.len(), 1);
+        assert!(
+            delta[0].contains("\"type\":\"delta\""),
+            "第二次推送应为差异包: {}",
+            delta[0]
+        );
+
+        // 接收端无基线（中途接入）直接收到该差异包
+        let mut receiver = StateMerge::new();
+        let merged = match receiver.merge_incoming("devA", false, &delta[0]).unwrap() {
+            MergeOutcome::Merged {
+                full, need_full, ..
+            } => {
+                assert!(need_full, "首包即差异包时必须请求全量重发");
+                full
+            }
+            MergeOutcome::Dropped => panic!("首包不应被丢弃"),
+        };
+        let v: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(
+            v.get("packageName").and_then(|x| x.as_str()).unwrap_or(""),
+            "com.x",
+            "全量必须带包名，实际: {}",
+            merged
+        );
+        assert_eq!(
+            v.get("appName").and_then(|x| x.as_str()).unwrap_or(""),
+            "App",
+            "全量必须带应用名，实际: {}",
+            merged
+        );
+    }
+
+    /// 旧版发送端的差异包不含身份字段：合并结果必须被标记为不完整状态。
+    ///
+    /// 该全量仍可交给界面展示，但平台不得据此写历史，否则会留下缺包名的条目。
+    #[test]
+    fn legacy_delta_without_identity_is_marked_partial() {
+        let mut receiver = StateMerge::new();
+        let delta = json!({
+            "type": "delta",
+            "featureKeyValue": "fid",
+            "changes": {"title": "标题", "text": "正文"},
+            "ts": crate::timestamp::now_ms(),
+        })
+        .to_string();
+
+        match receiver.merge_incoming("devA", false, &delta).unwrap() {
+            MergeOutcome::Merged {
+                missing_identity,
+                need_full,
+                full,
+                ..
+            } => {
+                assert!(need_full, "首包即差异包时必须请求全量重发");
+                assert!(
+                    missing_identity,
+                    "缺包名的合并结果必须标记为不完整: {}",
+                    full
+                );
+            }
+            MergeOutcome::Dropped => panic!("首包不应被丢弃"),
+        }
+    }
+
     /// 媒体位置必须随每次推送进入差量。
     ///
     /// 展示字段与进度在同一份报文里，但进度三元组是数值且每次都变；
@@ -1216,8 +1365,9 @@ mod tests {
         // 接收端依次合并：最终全量里的进度应为最新值
         let mut merged = String::new();
         for item in &items {
-            if let Some(MergeOutcome::Merged(_, full_json, _, _)) =
-                receiver.merge_incoming("devA", true, item)
+            if let Some(MergeOutcome::Merged {
+                full: full_json, ..
+            }) = receiver.merge_incoming("devA", true, item)
             {
                 merged = full_json;
             }
@@ -1285,7 +1435,7 @@ mod tests {
                 )
                 .unwrap()
             {
-                MergeOutcome::Merged(_, f, _, _) => f,
+                MergeOutcome::Merged { full: f, .. } => f,
                 MergeOutcome::Dropped => panic!("首次 FULL 不应被丢弃"),
             }
         };
@@ -1570,7 +1720,7 @@ mod tests {
         let payload = full.to_string();
         match sm.merge_incoming("devA", false, &payload).unwrap() {
             MergeOutcome::Dropped => {}
-            MergeOutcome::Merged(..) => panic!("过期包必须被丢弃"),
+            MergeOutcome::Merged { .. } => panic!("过期包必须被丢弃"),
         }
         // 丢弃后不应留下基线：后续带基线的 DELTA 仍会因无基线而请求 FULL
         let delta = json!({
@@ -1581,7 +1731,7 @@ mod tests {
         })
         .to_string();
         match sm.merge_incoming("devA", false, &delta).unwrap() {
-            MergeOutcome::Merged(_, _, _, need_full) => {
+            MergeOutcome::Merged { need_full, .. } => {
                 assert!(need_full, "丢弃过期包后不应留下可用基线")
             }
             MergeOutcome::Dropped => panic!("新包不应被丢弃"),
@@ -1603,7 +1753,7 @@ mod tests {
         })
         .to_string();
         match sm.merge_incoming("devA", false, &newer).unwrap() {
-            MergeOutcome::Merged(..) => {}
+            MergeOutcome::Merged { .. } => {}
             MergeOutcome::Dropped => panic!("首个新包不应被丢弃"),
         }
 
@@ -1618,7 +1768,7 @@ mod tests {
         .to_string();
         match sm.merge_incoming("devA", false, &older).unwrap() {
             MergeOutcome::Dropped => {}
-            MergeOutcome::Merged(..) => panic!("乱序旧包必须被丢弃"),
+            MergeOutcome::Merged { .. } => panic!("乱序旧包必须被丢弃"),
         }
     }
 
@@ -1635,7 +1785,7 @@ mod tests {
         })
         .to_string();
         match sm.merge_incoming("devA", false, &end).unwrap() {
-            MergeOutcome::Merged(_, _, is_end, _) => assert!(is_end, "结束标记应保留"),
+            MergeOutcome::Merged { is_end, .. } => assert!(is_end, "结束标记应保留"),
             MergeOutcome::Dropped => panic!("结束包不得被时间戳丢弃"),
         }
     }
