@@ -11,7 +11,7 @@ use base64::Engine;
 use crate::utils::encode_name_b64;
 use crate::{
     crypto::{aes, hkdf, spake2},
-    protocol::{codec, header::MessageType},
+    protocol::codec,
     quic, BroadcastHandle, BroadcastInfo, CoreContext, SafeContext,
 };
 
@@ -145,10 +145,15 @@ fn fire_pairing_result(ctx: &SafeContext, target_uuid: &str, success: i32, error
     }
 }
 
-/// 发起配对（发起方），自动完成完整配对流程。
+/// 发起配对（发起方）：只把 PAIRING_INIT 交出去，不等结果。
 ///
-/// 内部：SPAKE2 Prover → 发送 → 接收 PAIRING_RESP → 完成密钥协商 → 发送 ACCEPT → 等待 ACK → 回调。
-/// 目标 IP 由 core 内部的 `device_ips` 映射表解析。
+/// 返回非 0 只说明本机这一刻发不出去（传输层未就绪、候选地址都不可达），
+/// 与配对成败无关：对端是否已发现、配对码是否正确、是否被拒绝，都由随后到达的
+/// PAIRING_RESP / REJECT 驱动 `process_pairing_resp` / `process_reject` 上报，
+/// 平台端据 RESULT / ACCEPT / REJECT 回调判定终态。会话保留，平台可用同一枚配对码重发。
+///
+/// 目标地址交给 [crate::network::ensure_link] 汇总解析（发现结果、已知设备、对端活跃连接），
+/// 单一来源缺失不等于对端不可达。
 pub fn send_pairing_init(
     ctx: &SafeContext,
     local_uuid: &str,
@@ -157,8 +162,6 @@ pub fn send_pairing_init(
     battery: i32,
     device_type: &str,
 ) -> i32 {
-    let port = crate::protocol::codec::DEFAULT_TCP_PORT;
-
     let local_ip = crate::utils::get_local_ip();
     let (prover, spake2_pub) = spake2::generate_prover_session(expected_code);
 
@@ -166,10 +169,12 @@ pub fn send_pairing_init(
         let Ok(mut guard) = ctx.lock() else {
             return -1;
         };
-        // 配对会话按目标 uuid 隔离：prover 与期望配对码绑定到本次发起的对端
+        // 配对会话按目标 uuid 隔离：prover、期望配对码与本机身份一起登记，
+        // PAIRING_RESP 到达后的收尾已不在本函数栈上，须从会话取回发起方身份
         let session = guard.pairing_session_mut(target_uuid);
         session.expected_code = Some(expected_code.to_string());
         session.prover = Some(prover);
+        session.local_uuid = Some(local_uuid.to_string());
 
         guard
             .device_ips
@@ -180,134 +185,112 @@ pub fn send_pairing_init(
             .unwrap_or_default()
     };
 
-    if target_ip.is_empty() {
-        log::error!("配对发起: 无法获取目标设备IP, target_uuid={}", target_uuid);
-        fire_pairing_result(ctx, target_uuid, 0, "no_target_ip");
+    let Some(transport) =
+        crate::network::ensure_link(ctx, target_uuid, &target_ip, codec::DEFAULT_TCP_PORT)
+    else {
+        log::warn!(
+            "配对发起: 本机尚无可用链路 target={}, 已知地址={}",
+            target_uuid,
+            target_ip
+        );
         return -1;
-    }
+    };
 
-    // 配对走 QUIC：发 PAIRING_INIT 并等待同流回复的 PAIRING_RESP
     let init_payload =
         codec::pairing_init_payload(local_uuid, &spake2_pub, &local_ip, battery, device_type);
-    let ctx_ptr = ctx as *const SafeContext as usize;
-    let resp = match crate::network::request_response_over_quic(
-        ctx_ptr,
+    if !send_control_via(
+        &transport,
         target_uuid,
-        &target_ip,
-        port,
         crate::processing::CTRL_PAIRING_INIT,
         &init_payload,
-        60_000,
     ) {
-        Some(r) => r,
-        None => {
-            log::error!("配对发起: 等待 PAIRING_RESP 失败或超时");
-            fire_pairing_result(ctx, target_uuid, 0, "pairing_resp_timeout");
-            let reject = codec::reject_payload(local_uuid);
-            let _ = crate::network::send_once_over_quic(
-                ctx_ptr,
-                target_uuid,
-                &target_ip,
-                port,
-                crate::processing::CTRL_REJECT,
-                &reject,
-            );
-            return -1;
-        }
-    };
+        log::warn!("配对发起: PAIRING_INIT 未送出 target={}", target_uuid);
+        return -1;
+    }
+    0
+}
 
-    // 配对发起方读到的响应无会话 uuid 可比对
-    crate::processing::process_control_frame(ctx, None, MessageType::PAIRING_RESP, &resp.1);
-
-    let (ks, peer_lt_pub) = {
-        let Ok(mut g) = ctx.lock() else {
-            fire_pairing_result(ctx, target_uuid, 0, "context_lock_failed");
-            return -1;
+/// PAIRING_RESP 到达后的发起方收尾：完成 SPAKE2、落库长期公钥、回 ACCEPT 并上报结果。
+///
+/// 由 `process_pairing_resp` 在入站帧处理线程上调用。ACK 用单向发送换取结果确定性：
+/// 配对成败取决于对端是否收到并解开了 ACCEPT，而不取决于本机是否等到那条确认；
+/// 等到确认而失败会把已成功的配对判成失败。
+pub(crate) fn finish_pairing_as_initiator(ctx: &SafeContext, target_uuid: &str) {
+    let (local_uuid, session_key, peer_lt_pub) = {
+        let Ok(mut guard) = ctx.lock() else {
+            return;
         };
-        g.prune_expired_pairing_sessions();
-        match g.pairing_sessions.get_mut(target_uuid) {
-            Some(s) => (
-                s.session_key.take(),
-                s.pairing_ctx.as_ref().and_then(|c| c.peer_lt_pub.clone()),
+        guard.prune_expired_pairing_sessions();
+        match guard.pairing_sessions.get_mut(target_uuid) {
+            Some(session) => (
+                session.local_uuid.clone().unwrap_or_default(),
+                session.session_key.take(),
+                session
+                    .pairing_ctx
+                    .as_ref()
+                    .and_then(|c| c.peer_lt_pub.clone()),
             ),
-            None => (None, None),
+            None => (String::new(), None, None),
         }
     };
 
-    if let (Some(mut aes_key), Some(lt_pub)) = (ks, peer_lt_pub) {
-        log::info!("配对发起: SPAKE2 密钥协商成功，发送 ACCEPT");
-        let (local_pub_b64, derived_key) = {
-            let Ok(guard) = ctx.lock() else {
-                crate::crypto::zeroize_key(&mut aes_key);
-                fire_pairing_result(ctx, target_uuid, 0, "context_lock_failed");
-                return -1;
-            };
-            (
-                guard.crypto.local_pub_key_b64.clone().unwrap_or_default(),
-                guard.crypto.derive_session_key(&lt_pub),
-            )
-        };
-        // 用 K_s 加密本机 lt_pub，避免明文传输（K_s 仅用于本次公钥传输）
-        let enc_lt = aes::encrypt(&aes_key, local_pub_b64.as_bytes()).unwrap_or_default();
-        // 数据通道密钥由长期 ECDH 派生（与重连路径一致），K_s 不再作为会话密钥
-        let (b64, key_bytes) = match derived_key {
-            Some(k) => (base64::engine::general_purpose::STANDARD.encode(k), Some(k)),
-            None => {
-                log::error!("配对发起: ECDH 派生会话密钥失败，回落使用 K_s");
-                (
-                    base64::engine::general_purpose::STANDARD.encode(aes_key),
-                    None,
-                )
-            }
-        };
-        crate::crypto::zeroize_key(&mut aes_key);
-        {
-            let Ok(mut guard) = ctx.lock() else {
-                fire_pairing_result(ctx, target_uuid, 0, "context_lock_failed");
-                return -1;
-            };
-            guard.crypto.device_keys.insert(
-                target_uuid.to_string(),
-                crate::crypto::DeviceKeyEntry {
-                    remote_pub_key: lt_pub.clone(),
-                    aes_key_b64: b64,
-                    aes_key_bytes: key_bytes,
-                },
-            );
-            guard.pairing_sessions.remove(target_uuid);
-        }
-
-        // 发送 ACCEPT 并等待 ACK
-        let accept = codec::accept_payload(local_uuid, &enc_lt);
-        let acked = crate::network::request_response_over_quic(
-            ctx_ptr,
-            target_uuid,
-            &target_ip,
-            port,
-            crate::processing::CTRL_ACCEPT,
-            &accept,
-            10_000,
+    let (Some(mut aes_key), Some(lt_pub)) = (session_key, peer_lt_pub) else {
+        // 响应方未完成 SPAKE2（配对码不符）：带原因回 REJECT，对端据此提示"配对码不一致"而非笼统失败
+        log::warn!(
+            "配对发起: SPAKE2 会话密钥或对方公钥缺失 target={}",
+            target_uuid
         );
-        match acked {
-            Some(_) => log::info!("配对发起: 收到 ACK 确认"),
-            None => log::warn!("配对发起: 未收到 ACK 确认"),
+        let reject =
+            codec::reject_payload_with_reason(&local_uuid, codec::RejectReason::CODE_MISMATCH);
+        let _ = send_via_quic(ctx, target_uuid, crate::processing::CTRL_REJECT, &reject);
+        fire_pairing_result(ctx, target_uuid, 0, codec::RejectReason::CODE_MISMATCH);
+        return;
+    };
+
+    let (local_pub_b64, derived_key) = {
+        let Ok(guard) = ctx.lock() else {
+            crate::crypto::zeroize_key(&mut aes_key);
+            return;
+        };
+        (
+            guard.crypto.local_pub_key_b64.clone().unwrap_or_default(),
+            guard.crypto.derive_session_key(&lt_pub),
+        )
+    };
+    // 用 K_s 加密本机 lt_pub，避免明文传输（K_s 仅用于本次公钥传输）
+    let enc_lt = aes::encrypt(&aes_key, local_pub_b64.as_bytes()).unwrap_or_default();
+    // 数据通道密钥由长期 ECDH 派生（与重连路径一致），K_s 不再作为会话密钥
+    let (b64, key_bytes) = match derived_key {
+        Some(k) => (base64::engine::general_purpose::STANDARD.encode(k), Some(k)),
+        None => {
+            log::error!("配对发起: ECDH 派生会话密钥失败，回落使用 K_s");
+            (
+                base64::engine::general_purpose::STANDARD.encode(aes_key),
+                None,
+            )
         }
-        fire_pairing_result(ctx, target_uuid, 1, "ok");
-        return 0;
+    };
+    crate::crypto::zeroize_key(&mut aes_key);
+    {
+        let Ok(mut guard) = ctx.lock() else {
+            return;
+        };
+        guard.crypto.device_keys.insert(
+            target_uuid.to_string(),
+            crate::crypto::DeviceKeyEntry {
+                remote_pub_key: lt_pub.clone(),
+                aes_key_b64: b64,
+                aes_key_bytes: key_bytes,
+            },
+        );
+        guard.pairing_sessions.remove(target_uuid);
     }
 
-    log::warn!("配对发起: SPAKE2 会话密钥或对方公钥缺失");
-    let reject = codec::reject_payload(local_uuid);
-    let _ = crate::network::send_once_over_quic(
-        ctx_ptr,
-        target_uuid,
-        &target_ip,
-        port,
-        crate::processing::CTRL_REJECT,
-        &reject,
-    );
-    fire_pairing_result(ctx, target_uuid, 0, "session_missing");
-    0
+    let accept = codec::accept_payload(&local_uuid, &enc_lt);
+    if !send_via_quic(ctx, target_uuid, crate::processing::CTRL_ACCEPT, &accept) {
+        log::warn!("配对发起: ACCEPT 未送出 target={}", target_uuid);
+    }
+    fire_pairing_result(ctx, target_uuid, 1, "ok");
 }
 
 /// 解析 PAIRING_RESP 的目标对端 uuid。
@@ -345,6 +328,9 @@ fn resolve_pairing_resp_target(ctx: &CoreContext, uuid: &str) -> Option<String> 
 ///
 /// `uuid` 为接收方（本机）身份标识，用于编码到消息中；
 /// 会话按目标对端 uuid 从 `pairing_sessions` 查找。
+///
+/// 返回 0 表示 PAIRING_RESP 已送出；-2 表示配对码不一致（已回带原因的 REJECT）；
+/// 其余非 0 表示本机没有可用的配对会话或传输层，发起方需重新发起配对。
 pub fn send_pairing_resp(
     ctx: &SafeContext,
     uuid: &str,
@@ -422,8 +408,23 @@ pub fn send_pairing_resp(
         }
     };
     if msg.is_empty() {
-        log::error!("发送 PAIRING_RESP: 密钥协商失败，放弃发送");
-        return -1;
+        // SPAKE2 两端未协商出同一密钥即配对码不一致：带原因回 REJECT，
+        // 发起方据此把这段空等提前判成"配对码不一致"，而不是等满整段有效期。
+        log::error!(
+            "发送 PAIRING_RESP: 密钥协商失败，回复 REJECT target={}",
+            target_uuid
+        );
+        let reject = codec::reject_payload_with_reason(uuid, codec::RejectReason::CODE_MISMATCH);
+        if let Some(transport) = transport_handle(ctx) {
+            let _ = send_control_via(
+                &transport,
+                &target_uuid,
+                crate::processing::CTRL_REJECT,
+                &reject,
+            );
+        }
+        // -2 专指配对码不一致：与 -1（会话缺失、锁失败）区分，平台据此给出真实提示
+        return -2;
     }
 
     let sent = match transport_handle(ctx) {

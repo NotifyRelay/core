@@ -440,6 +440,10 @@ fn process_pairing_resp(ctx: &SafeContext, payload: &[u8]) -> i32 {
         }
     };
 
+    // 本机作为发起方（会话带期望配对码）时，本次响应即配对结果：收尾不在任何等待栈上，
+    // 由 finish_pairing_as_initiator 回 ACCEPT 并上报结果；否则本机是响应方，等 ACCEPT
+    let mut initiator_target: Option<String> = None;
+    let mut local_identity = String::new();
     if !session_id.is_empty() {
         let Ok(mut guard) = ctx.lock() else {
             if let Some(key) = ks.as_mut() {
@@ -458,6 +462,10 @@ fn process_pairing_resp(ctx: &SafeContext, payload: &[u8]) -> i32 {
                 peer_lt_pub: peer_lt_pub.clone(),
             });
             session.refresh_expiry();
+            if session.expected_code.is_some() {
+                initiator_target = Some(session_id.clone());
+                local_identity = session.local_uuid.clone().unwrap_or_default();
+            }
         }
     }
     if let Some(key) = ks.as_mut() {
@@ -466,6 +474,7 @@ fn process_pairing_resp(ctx: &SafeContext, payload: &[u8]) -> i32 {
 
     let data = serde_json::json!({
         "uuid": uuid,
+        "local_uuid": local_identity,
         "spake2_pub": spake2_pub,
         "lt_pub": peer_lt_pub.clone().unwrap_or_default(),
         "ip": ip,
@@ -481,6 +490,10 @@ fn process_pairing_resp(ctx: &SafeContext, payload: &[u8]) -> i32 {
         battery,
         peer_lt_pub.as_deref().unwrap_or(""),
     );
+
+    if let Some(target) = initiator_target {
+        crate::send::finish_pairing_as_initiator(ctx, &target);
+    }
     0
 }
 
@@ -1040,6 +1053,51 @@ mod tests {
         let guard = ctx.lock().unwrap();
         assert!(!guard.pairing_sessions.contains_key("expired"));
         assert!(guard.pairing_sessions.contains_key("current"));
+    }
+
+    /// 发起方会话必须记住本机身份，PAIRING_RESP 到达后的收尾才能编码出 ACCEPT 首段。
+    ///
+    /// 收尾不在 send_pairing_init 的栈上，身份只能随会话传递；缺失会让响应方
+    /// 按空 uuid 匹配不到会话，配对在密码学成功后仍然失败。
+    #[test]
+    fn initiator_session_records_local_uuid_for_late_accept() {
+        let ctx = Mutex::new(CoreContext::new());
+        {
+            let mut guard = ctx.lock().unwrap();
+            let session = guard.pairing_session_mut("peer-uuid");
+            session.expected_code = Some("123456".to_string());
+            session.local_uuid = Some("local-uuid".to_string());
+        }
+        {
+            let guard = ctx.lock().unwrap();
+            let session = guard.pairing_sessions.get("peer-uuid").expect("会话应存在");
+            assert_eq!(session.local_uuid.as_deref(), Some("local-uuid"));
+        }
+    }
+
+    /// 发起方会话由期望配对码标识；响应方会话（PAIRING_INIT 建立）不带它。
+    ///
+    /// process_pairing_resp 以该字段区分「本次响应即配对结果」与「等对端 ACCEPT」两条路径，
+    /// 判反会让发起方不回收尾、或让响应方提前替发起方发 ACCEPT。
+    #[test]
+    fn expected_code_distinguishes_initiator_from_responder() {
+        let ctx = Mutex::new(CoreContext::new());
+        {
+            let mut guard = ctx.lock().unwrap();
+            guard.pairing_session_mut("initiator").expected_code = Some("123456".to_string());
+            guard.pairing_session_mut("responder");
+        }
+        let guard = ctx.lock().unwrap();
+        assert!(guard
+            .pairing_sessions
+            .get("initiator")
+            .and_then(|s| s.expected_code.as_ref())
+            .is_some());
+        assert!(guard
+            .pairing_sessions
+            .get("responder")
+            .and_then(|s| s.expected_code.as_ref())
+            .is_none());
     }
 
     #[test]

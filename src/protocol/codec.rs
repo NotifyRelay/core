@@ -101,6 +101,8 @@ impl RejectReason {
     pub const VERSION_MISMATCH: &'static str = "version_mismatch";
     /// 用户主动拒绝/取消
     pub const REJECTED: &'static str = "rejected";
+    /// 配对码不一致：SPAKE2 两端未协商出同一密钥
+    pub const CODE_MISMATCH: &'static str = "code_mismatch";
 }
 
 /// ACK 载荷：对方 uuid。

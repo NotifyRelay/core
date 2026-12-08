@@ -133,12 +133,17 @@ pub struct PairingContext {
 /// K_s 仅用于加解密长期公钥 lt_pub 的一次传输：配对完成后清零，
 /// 数据通道密钥统一由「本机长期私钥 × 对端长期公钥 → ECDH + HKDF」派生，
 /// 与重连路径（process_handshake）保持一致。
+///
+/// 本机身份字段只由发起方写入：配对结果的等待由 PAIRING_RESP 到达驱动，
+/// 收尾阶段已不在发起调用的栈上，须由会话自带的身份编码 ACCEPT。
 pub struct PairingSession {
     pub prover: Option<crypto::spake2::Spake2ProverSession>,
     pub verifier: Option<crypto::spake2::Spake2VerifierSession>,
     pub session_key: Option<[u8; 32]>,
     pub pairing_ctx: Option<PairingContext>,
     pub expected_code: Option<String>,
+    /// 发起方本机 uuid：ACCEPT 首段，响应方据此匹配会话
+    pub local_uuid: Option<String>,
     pub expires_at: Instant,
 }
 
@@ -156,6 +161,7 @@ impl Default for PairingSession {
             session_key: None,
             pairing_ctx: None,
             expected_code: None,
+            local_uuid: None,
             expires_at: Instant::now() + PAIRING_SESSION_TTL,
         }
     }

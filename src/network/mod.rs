@@ -151,22 +151,6 @@ pub fn request_response_over_quic(
         .ok()?
 }
 
-/// 单向发送：在长连接上开一条流发送一帧（不等待回复）。
-pub fn send_once_over_quic(
-    ctx_ptr: usize,
-    uuid: &str,
-    ip: &str,
-    port: u16,
-    header: &str,
-    payload: &str,
-) -> bool {
-    let ctx = unsafe { &*(ctx_ptr as *const crate::SafeContext) };
-    let Some(transport) = ensure_link(ctx, uuid, ip, port) else {
-        return false;
-    };
-    transport.send(uuid, header, payload.as_bytes()).is_ok()
-}
-
 /// 确保到该设备存在长连接（幂等）。
 ///
 /// 多地址策略：同一设备可能有多个地址（mDNS 通告、已知设备表、连接来源 IP），
