@@ -991,11 +991,24 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// 这里显式开启保活，让长连接的维持不依赖应用层心跳是否恰好及时。
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(4);
 
+/// 文件通道单条流的接收窗口。
+///
+/// 接收端最多同时持有一个窗口（8 个 1 MiB 分块）；quinn 默认 1.25 MB，
+/// 与单包相当，多包在途时会因窗口等待 ACK 而空转。
+const TRANSFER_STREAM_WINDOW: u64 = 16 * 1024 * 1024;
+
+/// 连接级未确认数据上限；覆盖一条文件流与并行的控制帧。
+const TRANSFER_SEND_WINDOW: u64 = 32 * 1024 * 1024;
+
 /// 构造带保活与空闲超时的传输层配置（服务端与客户端共用同一套参数）。
 fn transport_with_keepalive() -> Arc<quinn::TransportConfig> {
     let mut cfg = quinn::TransportConfig::default();
     cfg.keep_alive_interval(Some(KEEPALIVE_INTERVAL));
     cfg.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().expect("空闲超时恒定可表示")));
+    cfg.stream_receive_window(
+        quinn::VarInt::from_u64(TRANSFER_STREAM_WINDOW).expect("窗口大小恒定可表示"),
+    );
+    cfg.send_window(TRANSFER_SEND_WINDOW);
     Arc::new(cfg)
 }
 

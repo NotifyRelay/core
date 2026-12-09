@@ -25,8 +25,18 @@ pub const CHUNK_SIZE: u32 = 1024 * 1024;
 /// 未归档时允许的最大文件数；超出即打包为单一归档。
 pub const MAX_FILES: usize = 32;
 
-/// 平台未提供内存预算时的回落值。
+/// 平台未提供内存预算时的回落值（仅用于推导接收窗口）。
 const FALLBACK_TOTAL_MEMORY: u64 = 2 * 1024 * 1024 * 1024;
+
+/// 接收窗口的下限与上限（分块数）：窗口决定同时在途的 FETCH 数量。
+const MIN_WINDOW_CHUNKS: u64 = 2;
+const MAX_WINDOW_CHUNKS: u64 = 8;
+
+/// 内存预算换算成接收窗口分块数的分母（预算 / 该值 = 分块数）。
+const WINDOW_BUDGET_DIVISOR: u64 = 256 * 1024 * 1024;
+
+/// 进度事件的最小间隔；更密的进度只增加回调与界面开销。
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// 单帧等待上限。
 const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
@@ -47,7 +57,6 @@ pub mod op {
 /// 失败原因码（与平台侧的展示文案分离）。
 pub mod reason {
     pub const NO_DOWNLOAD_DIR: u8 = 1;
-    pub const TOO_LARGE: u8 = 2;
     pub const WRITE_FAILED: u8 = 3;
     pub const PEER_OFFLINE: u8 = 4;
     pub const TIMEOUT: u8 = 5;
@@ -55,17 +64,18 @@ pub mod reason {
     pub const BAD_CHUNK: u8 = 7;
     pub const ARCHIVE_FAILED: u8 = 8;
     pub const INTERNAL: u8 = 9;
+    pub const NO_SPACE: u8 = 10;
 
     pub fn code(value: u8) -> &'static str {
         match value {
             NO_DOWNLOAD_DIR => "no_download_dir",
-            TOO_LARGE => "too_large",
             WRITE_FAILED => "write_failed",
             PEER_OFFLINE => "peer_offline",
             TIMEOUT => "timeout",
             CANCELED => "canceled",
             BAD_CHUNK => "bad_chunk",
             ARCHIVE_FAILED => "archive_failed",
+            NO_SPACE => "no_space",
             _ => "internal",
         }
     }
@@ -91,7 +101,12 @@ struct RecvFile {
     meta: FileMeta,
     part: PathBuf,
     final_path: PathBuf,
+    /// 已落盘的区间（按起点升序、互不重叠）；乱序到达的分块只改变区间，不改变落盘顺序。
+    covered: Vec<(u64, u64)>,
+    /// 从文件开头连续落盘的字节数（进度口径）。
     done: u64,
+    /// 拉取期间持有，提交或清理前置 None：Windows 不允许改名或删除仍打开的句柄。
+    file: Option<File>,
 }
 
 /// 出站传输（本机发送）。
@@ -104,6 +119,8 @@ struct Outbound {
     total: u64,
     canceled: AtomicBool,
     temp_archive: Option<PathBuf>,
+    /// 按 file_index 缓存读句柄：同一文件的分块连续到达时不重复 open。
+    readers: Mutex<HashMap<u16, File>>,
 }
 
 /// 入站传输（本机接收）。
@@ -116,6 +133,8 @@ struct Inbound {
     total: u64,
     tx: Mutex<Option<mpsc::Sender<ChunkMsg>>>,
     canceled: AtomicBool,
+    /// 接收窗口字节数：同时在途的 FETCH 请求总量上限。
+    window: u64,
 }
 
 /// 投递给拉取线程的分块。
@@ -379,6 +398,59 @@ pub fn now_ms() -> i64 {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
+// ==================== 预算与空间 ====================
+
+/// 接收窗口字节数：内存预算的 1/256，钳制在 2–8 个分块。
+///
+/// 窗口只决定同时在途的分块数；文件大小与窗口无关（分块流式落盘）。
+fn window_bytes(total_memory: u64) -> u64 {
+    let chunks = (total_memory / WINDOW_BUDGET_DIVISOR).clamp(MIN_WINDOW_CHUNKS, MAX_WINDOW_CHUNKS);
+    chunks * u64::from(CHUNK_SIZE)
+}
+
+/// 目录所在文件系统的可用字节数；平台无法取得时返回 None（调用方不做预检）。
+fn free_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+            return None;
+        }
+        return Some(stat.f_bavail as u64 * stat.f_frsize as u64);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                directory_name: *const u16,
+                free_bytes_available: *mut u64,
+                total_number_of_bytes: *mut u64,
+                total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+
+        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut available: u64 = 0;
+        let mut total: u64 = 0;
+        let mut total_free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut total_free)
+        };
+        return (ok != 0).then_some(available);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        None
+    }
+}
 // ==================== 出站 ====================
 
 /// 平台请求发送一批文件。
@@ -393,7 +465,6 @@ fn offer(
     kind: &str,
     files_json: &str,
 ) -> String {
-    let budget = inner.total_memory.load(Ordering::Relaxed);
     let mut files: Vec<SendFile> = match parse_files(files_json) {
         Ok(files) => files,
         Err(message) => return failed_reply("", "internal", &message),
@@ -401,7 +472,7 @@ fn offer(
     if files.is_empty() {
         return failed_reply("", "internal", "文件清单为空");
     }
-    for file in files.iter() {
+    for file in files.iter_mut() {
         if !file.path.is_file() {
             return failed_reply(
                 "",
@@ -409,8 +480,9 @@ fn offer(
                 &format!("文件不存在: {}", file.path.display()),
             );
         }
-        if file.meta.size > budget {
-            return failed_reply("", "too_large", "单个文件超过设备总内存");
+        // 平台给出的长度可能缺失或过期：以实际文件长度为准，避免分块越界或整笔传 0 字节
+        if let Ok(meta) = fs::metadata(&file.path) {
+            file.meta.size = meta.len();
         }
     }
 
@@ -432,17 +504,18 @@ fn offer(
                 archive = true;
                 temp_archive = Some(path);
             }
-            Err(code) => return failed_reply("", code, "归档失败"),
+            Err(code) => {
+                let message = if code == "no_space" {
+                    "缓存目录空间不足"
+                } else {
+                    "归档失败"
+                };
+                return failed_reply("", code, message);
+            }
         }
     }
 
     let total: u64 = files.iter().map(|f| f.meta.size).sum();
-    if archive && total > budget {
-        if let Some(path) = temp_archive.as_ref() {
-            let _ = fs::remove_file(path);
-        }
-        return failed_reply("", "too_large", "归档体积超过设备总内存");
-    }
 
     let xid = inner.next_xid.fetch_add(1, Ordering::Relaxed);
     let transfer_id = format!("{}-{}", xid, now_ms());
@@ -455,6 +528,7 @@ fn offer(
         total,
         canceled: AtomicBool::new(false),
         temp_archive,
+        readers: Mutex::new(HashMap::new()),
     });
 
     let stream = match transport.open_transfer_stream(target) {
@@ -590,6 +664,7 @@ fn serve_outbound(
     total: u64,
 ) {
     let mut sent: u64 = 0;
+    let mut last_emit = std::time::Instant::now();
     loop {
         let frame = match stream.read_frame(FRAME_TIMEOUT) {
             Ok(Some(frame)) => frame,
@@ -649,6 +724,9 @@ fn serve_outbound(
                 let Some(outbound) = lookup_outbound(inner, xid) else {
                     break;
                 };
+                if outbound.canceled.load(Ordering::Relaxed) {
+                    break;
+                }
                 let Some(file) = outbound.files.get(file_index as usize) else {
                     fail_outbound(
                         inner,
@@ -665,8 +743,8 @@ fn serve_outbound(
                 let capped = length.min(CHUNK_SIZE);
                 let remaining = file.meta.size.saturating_sub(position);
                 let want = u64::from(capped).min(remaining);
-                let mut data = vec![0u8; want as usize];
-                if !read_at(&file.path, position, &mut data) {
+                let Some(data) = read_chunk_from(&outbound, file_index, position, want as usize)
+                else {
                     fail_outbound(
                         inner,
                         handle,
@@ -678,7 +756,7 @@ fn serve_outbound(
                         total,
                     );
                     break;
-                }
+                };
                 let eof = position + want >= file.meta.size;
                 let chunk = encode_chunk(file_index, position, &data, eof);
                 if let Err(e) = stream.write_frame(WIRE_HEADER, &chunk) {
@@ -696,22 +774,25 @@ fn serve_outbound(
                     break;
                 }
                 sent = sent.saturating_add(want);
-                emit(
-                    handle,
-                    peer,
-                    "progress",
-                    &serde_json::json!({
-                        "xid": xid,
-                        "transferId": transfer_id,
-                        "kind": outbound.kind,
-                        "peer": peer,
-                        "fileName": file.meta.name,
-                        "fileIndex": file_index,
-                        "done": sent.min(total),
-                        "total": total,
-                    })
-                    .to_string(),
-                );
+                if last_emit.elapsed() >= PROGRESS_INTERVAL {
+                    last_emit = std::time::Instant::now();
+                    emit(
+                        handle,
+                        peer,
+                        "progress",
+                        &serde_json::json!({
+                            "xid": xid,
+                            "transferId": transfer_id,
+                            "kind": outbound.kind,
+                            "peer": peer,
+                            "fileName": file.meta.name,
+                            "fileIndex": file_index,
+                            "done": sent.min(total),
+                            "total": total,
+                        })
+                        .to_string(),
+                    );
+                }
             }
             op::COMPLETE => {
                 stream.finish();
@@ -756,14 +837,23 @@ fn serve_outbound(
     }
 }
 
-fn read_at(path: &Path, position: u64, buffer: &mut [u8]) -> bool {
-    let Ok(mut file) = File::open(path) else {
-        return false;
-    };
-    if file.seek(SeekFrom::Start(position)).is_err() {
-        return false;
+/// 读取一个分块：按 file_index 复用读句柄，避免每块重新 open。
+fn read_chunk_from(
+    outbound: &Outbound,
+    file_index: u16,
+    position: u64,
+    want: usize,
+) -> Option<Vec<u8>> {
+    let mut data = vec![0u8; want];
+    let mut readers = outbound.readers.lock().ok()?;
+    if let std::collections::hash_map::Entry::Vacant(slot) = readers.entry(file_index) {
+        let path = outbound.files.get(file_index as usize)?.path.clone();
+        slot.insert(File::open(path).ok()?);
     }
-    file.read_exact(buffer).is_ok()
+    let mut cursor: &File = readers.get(&file_index)?;
+    cursor.seek(SeekFrom::Start(position)).ok()?;
+    cursor.read_exact(&mut data).ok()?;
+    Some(data)
 }
 
 fn lookup_outbound(inner: &Arc<Inner>, xid: u32) -> Option<Arc<Outbound>> {
@@ -777,6 +867,9 @@ fn cleanup_outbound(inner: &Arc<Inner>, xid: u32) {
         .ok()
         .and_then(|mut map| map.remove(&xid));
     if let Some(outbound) = removed {
+        if let Ok(mut readers) = outbound.readers.lock() {
+            readers.clear();
+        }
         if let Some(path) = outbound.temp_archive.as_ref() {
             let _ = fs::remove_file(path);
         }
@@ -853,6 +946,11 @@ fn build_archive(inner: &Arc<Inner>, files: &[SendFile]) -> Result<(PathBuf, u64
     let dir = PathBuf::from(cache);
     if fs::create_dir_all(&dir).is_err() {
         return Err("archive_failed");
+    }
+    // 归档要整份落进缓存目录：空间不足在开始写之前判定，避免留下半成品
+    let need: u64 = files.iter().map(|f| f.meta.size).sum();
+    if free_bytes(&dir).is_some_and(|free| need > free) {
+        return Err("no_space");
     }
     let path = dir.join(format!("NotifyRelay_{}.zip", now_ms()));
     let file = File::create(&path).map_err(|_| "archive_failed")?;
@@ -961,22 +1059,22 @@ fn handle_offer(ctx: &SafeContext, peer: &str, payload: &[u8]) -> i32 {
         })
         .unwrap_or_default();
 
-    let (download_dir, writer) = {
+    let (download_dir, budget, writer) = {
         let Ok(guard) = ctx.lock() else {
             return -1;
         };
-        let download_dir = guard
-            .file_transfer
-            .inner()
+        let inner = guard.file_transfer.inner();
+        let download_dir = inner
             .download_dir
             .lock()
             .map(|d| d.clone())
             .unwrap_or_default();
+        let budget = inner.total_memory.load(Ordering::Relaxed);
         let writer = guard
             .quic
             .as_ref()
             .and_then(|quic| quic.take_file_writer(peer));
-        (download_dir, writer)
+        (download_dir, budget, writer)
     };
     let handle = FileChannelHandle::new(ctx_ptr_of(ctx));
 
@@ -1061,7 +1159,30 @@ fn handle_offer(ctx: &SafeContext, peer: &str, payload: &[u8]) -> i32 {
         );
         return -1;
     }
-    let files: Vec<RecvFile> = entries
+    // 落盘容量决定能否接手：内存与文件大小无关（分块流式落盘），空间不足必须在写之前拒绝
+    let need = entries
+        .iter()
+        .map(|entry| entry.size)
+        .sum::<u64>()
+        .max(total);
+    if free_bytes(&dir).is_some_and(|free| need > free) {
+        let _ = writer.write_frame(WIRE_HEADER, &encode_accept(false, reason::NO_SPACE));
+        emit(
+            &handle,
+            peer,
+            "failed",
+            &serde_json::json!({
+                "xid": xid,
+                "kind": kind,
+                "peer": peer,
+                "errorCode": "no_space",
+            })
+            .to_string(),
+        );
+        return -1;
+    }
+
+    let mut files: Vec<RecvFile> = entries
         .into_iter()
         .map(|entry| {
             let final_path = unique_path(&dir, &entry.name);
@@ -1076,12 +1197,25 @@ fn handle_offer(ctx: &SafeContext, peer: &str, payload: &[u8]) -> i32 {
                 meta: entry,
                 part,
                 final_path,
+                covered: Vec::new(),
                 done: 0,
+                file: None,
             }
         })
         .collect();
-    if files.iter().any(|f| File::create(&f.part).is_err()) {
-        for file in files.iter() {
+    let mut created = true;
+    for file in files.iter_mut() {
+        match File::create(&file.part) {
+            Ok(handle) => file.file = Some(handle),
+            Err(_) => {
+                created = false;
+                break;
+            }
+        }
+    }
+    if !created {
+        for file in files.iter_mut() {
+            file.file = None;
             let _ = fs::remove_file(&file.part);
         }
         let _ = writer.write_frame(WIRE_HEADER, &encode_accept(false, reason::WRITE_FAILED));
@@ -1109,6 +1243,7 @@ fn handle_offer(ctx: &SafeContext, peer: &str, payload: &[u8]) -> i32 {
         files: Mutex::new(files),
         tx: Mutex::new(None),
         canceled: AtomicBool::new(false),
+        window: window_bytes(budget),
     });
     {
         let Ok(guard) = ctx.lock() else {
@@ -1139,7 +1274,7 @@ fn handle_offer(ctx: &SafeContext, peer: &str, payload: &[u8]) -> i32 {
         .to_string(),
     );
 
-    // 拉取线程：逐包请求、落盘、再请求下一包
+    // 拉取线程：按窗口持续请求，落盘与请求互不等待
     let pull_ctx = ctx_ptr_of(ctx);
     let pull_inbound = inbound.clone();
     let pull_handle = handle.clone();
@@ -1225,6 +1360,8 @@ fn run_pull(ctx_ptr: usize, inbound: Arc<Inbound>, writer: FileWriter, handle: F
         *slot = Some(tx);
     }
     let total_files = inbound.files.lock().map(|f| f.len()).unwrap_or(0);
+    let window = inbound.window.max(u64::from(CHUNK_SIZE));
+    let mut last_emit = std::time::Instant::now();
     for index in 0..total_files {
         if inbound.canceled.load(Ordering::Relaxed) {
             break;
@@ -1238,45 +1375,60 @@ fn run_pull(ctx_ptr: usize, inbound: Arc<Inbound>, writer: FileWriter, handle: F
             };
             (file.meta.size, file.meta.name.clone())
         };
-        let mut position = 0u64;
-        while position < size {
-            let length = (size - position).min(u64::from(CHUNK_SIZE)) as u32;
-            let request = encode_fetch(index as u16, position, length);
-            if writer.write_frame(WIRE_HEADER, &request).is_err() {
+        let mut next_position = 0u64;
+        let mut done = 0u64;
+        // 先填满窗口：等待与落盘同一包时，后续请求已在途，链路不空转
+        while next_position < size && next_position - done < window {
+            if !send_fetch(&writer, index as u16, &mut next_position, size) {
                 finish_inbound(ctx_ptr, &inbound, &handle, "peer_offline", None);
                 return;
             }
-            match wait_chunk(&inbound, &rx) {
-                Some(chunk) => {
-                    if !write_chunk(&inbound, &chunk) {
-                        finish_inbound(ctx_ptr, &inbound, &handle, "write_failed", None);
-                        return;
-                    }
-                    position = chunk.position + chunk.data.len() as u64;
-                    let (done, total) = progress_of(&inbound);
-                    emit(
-                        &handle,
-                        &inbound.peer,
-                        "progress",
-                        &serde_json::json!({
-                            "xid": inbound.xid,
-                            "kind": inbound.kind,
-                            "peer": inbound.peer,
-                            "fileName": name,
-                            "fileIndex": index,
-                            "done": done,
-                            "total": total,
-                        })
-                        .to_string(),
-                    );
-                }
-                None => {
-                    finish_inbound(ctx_ptr, &inbound, &handle, "timeout", None);
+        }
+        while done < size {
+            let Some(chunk) = wait_chunk(&inbound, &rx) else {
+                finish_inbound(ctx_ptr, &inbound, &handle, "timeout", None);
+                return;
+            };
+            if chunk.file_index as usize != index {
+                log::warn!(
+                    "文件通道: 忽略不属于当前文件的分块 {} != {}",
+                    chunk.file_index,
+                    index
+                );
+                continue;
+            }
+            let Some(written) = write_chunk(&inbound, &chunk) else {
+                finish_inbound(ctx_ptr, &inbound, &handle, "write_failed", None);
+                return;
+            };
+            done = written;
+            while next_position < size && next_position.saturating_sub(done) < window {
+                if !send_fetch(&writer, index as u16, &mut next_position, size) {
+                    finish_inbound(ctx_ptr, &inbound, &handle, "peer_offline", None);
                     return;
                 }
             }
             if inbound.canceled.load(Ordering::Relaxed) {
                 return;
+            }
+            if last_emit.elapsed() >= PROGRESS_INTERVAL {
+                last_emit = std::time::Instant::now();
+                let (done_total, total) = progress_of(&inbound);
+                emit(
+                    &handle,
+                    &inbound.peer,
+                    "progress",
+                    &serde_json::json!({
+                        "xid": inbound.xid,
+                        "kind": inbound.kind,
+                        "peer": inbound.peer,
+                        "fileName": name,
+                        "fileIndex": index,
+                        "done": done_total,
+                        "total": total,
+                    })
+                    .to_string(),
+                );
             }
         }
     }
@@ -1284,6 +1436,17 @@ fn run_pull(ctx_ptr: usize, inbound: Arc<Inbound>, writer: FileWriter, handle: F
     writer.finish();
     let final_path = commit_files(&inbound);
     finish_inbound(ctx_ptr, &inbound, &handle, "", final_path);
+}
+
+/// 请求下一包；返回 false 表示流已不可写。
+fn send_fetch(writer: &FileWriter, index: u16, next_position: &mut u64, size: u64) -> bool {
+    let length = (size - *next_position).min(u64::from(CHUNK_SIZE)) as u32;
+    let request = encode_fetch(index, *next_position, length);
+    if writer.write_frame(WIRE_HEADER, &request).is_err() {
+        return false;
+    }
+    *next_position += u64::from(length);
+    true
 }
 
 fn wait_chunk(inbound: &Arc<Inbound>, rx: &Receiver<ChunkMsg>) -> Option<ChunkMsg> {
@@ -1302,32 +1465,51 @@ fn wait_chunk(inbound: &Arc<Inbound>, rx: &Receiver<ChunkMsg>) -> Option<ChunkMs
     None
 }
 
-fn write_chunk(inbound: &Arc<Inbound>, chunk: &ChunkMsg) -> bool {
-    let Ok(mut files) = inbound.files.lock() else {
-        return false;
-    };
-    let Some(file) = files.get_mut(chunk.file_index as usize) else {
-        return false;
-    };
-    if chunk.position != file.done {
+/// 落盘一个分块，返回该文件从头连续落盘到的字节数。
+///
+/// 多包在途时帧的分派顺序不保证与请求顺序一致，故按位置写入并只把区间合并进度；
+/// 读句柄在接手时已打开，按位置 seek 复用。
+fn write_chunk(inbound: &Arc<Inbound>, chunk: &ChunkMsg) -> Option<u64> {
+    let mut files = inbound.files.lock().ok()?;
+    let file = files.get_mut(chunk.file_index as usize)?;
+    let handle = file.file.as_ref()?;
+    let start = chunk.position;
+    let end = start.checked_add(chunk.data.len() as u64)?;
+    if end > file.meta.size {
         log::warn!(
-            "文件通道: 分块位置不连续 {} != {}",
-            chunk.position,
-            file.done
+            "文件通道: 分块越界 {} + {} > {}",
+            start,
+            chunk.data.len(),
+            file.meta.size
         );
-        return false;
+        return None;
     }
-    let Ok(mut handle) = fs::OpenOptions::new().write(true).open(&file.part) else {
-        return false;
-    };
-    if handle.seek(SeekFrom::Start(chunk.position)).is_err() {
-        return false;
+    if !chunk.data.is_empty() {
+        let mut cursor: &File = handle;
+        cursor.seek(SeekFrom::Start(start)).ok()?;
+        cursor.write_all(&chunk.data).ok()?;
+        file.done = merge_covered(&mut file.covered, start, end);
     }
-    if handle.write_all(&chunk.data).is_err() {
-        return false;
+    Some(file.done)
+}
+
+/// 记录已落盘区间并返回从 0 连续到达的末尾。
+fn merge_covered(covered: &mut Vec<(u64, u64)>, start: u64, end: u64) -> u64 {
+    covered.push((start, end));
+    covered.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(covered.len());
+    for &(start, end) in covered.iter() {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
     }
-    file.done += chunk.data.len() as u64;
-    true
+    *covered = merged;
+    covered
+        .first()
+        .filter(|range| range.0 == 0)
+        .map(|range| range.1)
+        .unwrap_or(0)
 }
 
 fn progress_of(inbound: &Arc<Inbound>) -> (u64, u64) {
@@ -1345,6 +1527,8 @@ fn commit_files(inbound: &Arc<Inbound>) -> Option<String> {
     };
     let mut last = None;
     for file in files.iter_mut() {
+        // 句柄必须先释放：Windows 不允许改名或删除仍打开的文件
+        file.file = None;
         if fs::rename(&file.part, &file.final_path).is_ok() {
             last = Some(file.final_path.to_string_lossy().to_string());
         } else {
@@ -1362,8 +1546,9 @@ fn finish_inbound(
     path: Option<String>,
 ) {
     if !error_code.is_empty() {
-        if let Ok(files) = inbound.files.lock() {
-            for file in files.iter() {
+        if let Ok(mut files) = inbound.files.lock() {
+            for file in files.iter_mut() {
+                file.file = None;
                 let _ = fs::remove_file(&file.part);
             }
         }
@@ -1504,8 +1689,9 @@ pub fn cancel(ctx: &SafeContext, xid: u32) -> bool {
 fn cleanup_inbound_by_inner(inner: &Arc<Inner>, xid: u32) {
     if let Ok(mut map) = inner.inbound.lock() {
         if let Some(inbound) = map.remove(&xid) {
-            if let Ok(files) = inbound.files.lock() {
-                for file in files.iter() {
+            if let Ok(mut files) = inbound.files.lock() {
+                for file in files.iter_mut() {
+                    file.file = None;
                     let _ = fs::remove_file(&file.part);
                 }
             }
@@ -1588,5 +1774,74 @@ mod tests {
         assert_eq!(read_u16(&frame, &mut pos).unwrap(), 2);
         assert_eq!(read_u64(&frame, &mut pos).unwrap(), 1024);
         assert_eq!(read_u32(&frame, &mut pos).unwrap(), 512);
+    }
+
+    #[test]
+    fn window_scales_with_budget_within_bounds() {
+        let chunk = u64::from(CHUNK_SIZE);
+        assert_eq!(window_bytes(0), MIN_WINDOW_CHUNKS * chunk);
+        assert_eq!(window_bytes(512 * 1024 * 1024), MIN_WINDOW_CHUNKS * chunk);
+        assert_eq!(window_bytes(1024 * 1024 * 1024), 4 * chunk);
+        assert_eq!(
+            window_bytes(2 * 1024 * 1024 * 1024),
+            MAX_WINDOW_CHUNKS * chunk
+        );
+        assert_eq!(
+            window_bytes(64 * 1024 * 1024 * 1024),
+            MAX_WINDOW_CHUNKS * chunk
+        );
+    }
+
+    #[test]
+    fn covered_reports_contiguous_prefix_only() {
+        let mut covered: Vec<(u64, u64)> = Vec::new();
+        assert_eq!(merge_covered(&mut covered, 1, 2), 0);
+        assert_eq!(merge_covered(&mut covered, 3, 4), 0);
+        assert_eq!(merge_covered(&mut covered, 0, 1), 2);
+        assert_eq!(merge_covered(&mut covered, 2, 3), 4);
+        assert_eq!(covered, vec![(0, 4)]);
+    }
+
+    #[test]
+    fn covered_merges_duplicate_ranges() {
+        let mut covered: Vec<(u64, u64)> = Vec::new();
+        assert_eq!(merge_covered(&mut covered, 0, 2), 2);
+        assert_eq!(merge_covered(&mut covered, 0, 2), 2);
+        assert_eq!(merge_covered(&mut covered, 1, 3), 3);
+        assert_eq!(covered, vec![(0, 3)]);
+    }
+
+    #[test]
+    fn reader_handle_is_reused_across_positions() {
+        let path = std::env::temp_dir().join(format!("notifyrelay_chunk_{}.bin", now_ms()));
+        let mut source = vec![0u8; 4096];
+        for (index, byte) in source.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        fs::write(&path, &source).expect("写入临时文件");
+        let outbound = Outbound {
+            xid: 1,
+            peer: "peer".to_string(),
+            kind: "file".to_string(),
+            archive: false,
+            files: vec![SendFile {
+                meta: FileMeta {
+                    name: "source.bin".to_string(),
+                    size: source.len() as u64,
+                    mime: "application/octet-stream".to_string(),
+                },
+                path: path.clone(),
+            }],
+            total: source.len() as u64,
+            canceled: AtomicBool::new(false),
+            temp_archive: None,
+            readers: Mutex::new(HashMap::new()),
+        };
+        let head = read_chunk_from(&outbound, 0, 1024, 512).expect("读取首块");
+        let tail = read_chunk_from(&outbound, 0, 3584, 512).expect("读取末块");
+        assert_eq!(head, source[1024..1536]);
+        assert_eq!(tail, source[3584..4096]);
+        assert_eq!(outbound.readers.lock().map(|r| r.len()).unwrap_or(0), 1);
+        let _ = fs::remove_file(&path);
     }
 }
