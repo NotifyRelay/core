@@ -27,7 +27,7 @@ pub enum DlnaTransportCommand {
 
 /// 通过 SSDP 发现 MediaRenderer 并读取设备描述。
 pub fn discover_renderers(timeout_ms: u64) -> Vec<DlnaRenderer> {
-    let locations = miplay_core::discover_ssdp_locations(MEDIA_RENDERER_ST, timeout_ms);
+    let locations = super::discovery::discover_ssdp_locations(MEDIA_RENDERER_ST, timeout_ms);
     let mut seen = HashSet::new();
     let mut renderers: BTreeMap<Ipv4Addr, DlnaRenderer> = BTreeMap::new();
     for location in locations {

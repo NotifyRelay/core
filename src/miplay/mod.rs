@@ -1,5 +1,6 @@
 //! MiPlay 音频子系统。
 
+mod discovery;
 mod dlna;
 mod manager;
 mod receiver;

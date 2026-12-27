@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::discovery::{discover_mdns_services, MdnsServiceRecord};
 use miplay_core::audio_formats::AudioCodecPreference;
-use miplay_core::discovery::{discover_mdns_services, MdnsServiceRecord};
 use miplay_core::session::{EngineState, MiPlayStreamEngine};
 use miplay_core::DlnaHttpStreamServer;
 use rusty_aac::{AacEncoder, AacEncoderConfig};
