@@ -8,6 +8,7 @@ mod types;
 pub use manager::{ConfigSink, MiPlayManager};
 pub use receiver::MiPlayIdentity;
 pub use types::{
-    MiPlayActionKind, MiPlayAudioFormat, MiPlayDevice, MiPlayEvent, MiPlayEventKind, MiPlayFailure,
-    MiPlayPhase, MiPlayReceiverConfig, MiPlayReceiverState, MiPlaySnapshot,
+    MiPlayActionKind, MiPlayAudioFormat, MiPlayDevice, MiPlayDeviceKind, MiPlayEvent,
+    MiPlayEventKind, MiPlayFailure, MiPlayPhase, MiPlayProtocol, MiPlayReceiverConfig,
+    MiPlayReceiverStage, MiPlayReceiverState, MiPlaySnapshot,
 };

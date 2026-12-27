@@ -20,8 +20,9 @@ use super::receiver::{
     RunnableReceiverConfig,
 };
 use super::types::{
-    MiPlayActionKind, MiPlayAudioFormat, MiPlayDevice, MiPlayEvent, MiPlayEventKind, MiPlayFailure,
-    MiPlayPhase, MiPlayReceiverConfig, MiPlayReceiverState, MiPlaySnapshot,
+    MiPlayActionKind, MiPlayAudioFormat, MiPlayDevice, MiPlayDeviceKind, MiPlayEvent,
+    MiPlayEventKind, MiPlayFailure, MiPlayPhase, MiPlayProtocol, MiPlayReceiverConfig,
+    MiPlayReceiverStage, MiPlayReceiverState, MiPlaySnapshot,
 };
 
 const CONTROL_PORT: u16 = 8899;
@@ -391,7 +392,7 @@ impl MiPlayManager {
             data.snapshot.format = None;
             let mut receiver = MiPlayReceiverState::default();
             receiver.volume = volume;
-            receiver.stage = "starting".to_string();
+            receiver.stage = MiPlayReceiverStage::Starting;
             data.snapshot.receiver = Some(receiver);
             let inner = Arc::clone(&self.inner);
             let runnable = RunnableReceiverConfig {
@@ -492,15 +493,15 @@ impl MiPlayManager {
                 .snapshot
                 .receiver
                 .as_ref()
-                .map(|receiver| receiver.protocol.clone())
-                .unwrap_or_default();
+                .map(|receiver| receiver.protocol)
+                .unwrap_or(MiPlayProtocol::Unknown);
             match data.receiver.as_ref() {
                 Some(runtime) => (Arc::clone(runtime), protocol),
                 None => return Some(busy_failure()),
             }
         };
-        let result = if protocol == "airplay" || protocol == "dlna" {
-            runtime.send_network_action(&protocol, action, position_ms)
+        let result = if matches!(protocol, MiPlayProtocol::AirPlay | MiPlayProtocol::Dlna) {
+            runtime.send_network_action(protocol.as_wire(), action, position_ms)
         } else {
             runtime.send_action(action, position_ms)
         };
@@ -521,15 +522,15 @@ impl MiPlayManager {
                         .snapshot
                         .receiver
                         .as_ref()
-                        .map(|receiver| receiver.protocol.clone())
-                        .unwrap_or_default();
+                        .map(|receiver| receiver.protocol)
+                        .unwrap_or(MiPlayProtocol::Unknown);
                     (Arc::clone(runtime), protocol)
                 }
                 _ => return Some(busy_failure()),
             }
         };
-        let result = if protocol == "airplay" || protocol == "dlna" {
-            runtime.set_network_volume(&protocol, percent)
+        let result = if matches!(protocol, MiPlayProtocol::AirPlay | MiPlayProtocol::Dlna) {
+            runtime.set_network_volume(protocol.as_wire(), percent)
         } else {
             runtime.set_volume(percent)
         };
@@ -569,20 +570,20 @@ impl MiPlayManager {
                 .snapshot
                 .receiver
                 .as_ref()
-                .map(|receiver| receiver.protocol.clone())
-                .unwrap_or_default();
+                .map(|receiver| receiver.protocol)
+                .unwrap_or(MiPlayProtocol::Unknown);
             if let Some(receiver) = data.snapshot.receiver.as_mut() {
                 receiver.output_suspended = suspended;
             }
             (runtime, protocol)
         };
-        if protocol == "airplay" || protocol == "dlna" {
+        if matches!(protocol, MiPlayProtocol::AirPlay | MiPlayProtocol::Dlna) {
             let action = if suspended {
                 MiPlayActionKind::Pause
             } else {
                 MiPlayActionKind::Resume
             };
-            let _ = runtime.send_network_action(&protocol, action, 0);
+            let _ = runtime.send_network_action(protocol.as_wire(), action, 0);
         } else if suspended {
             runtime.suspend_output();
         } else {
@@ -779,13 +780,18 @@ fn merge_records(
         });
         let kind = txt("dev")
             .map(device_kind_name)
-            .unwrap_or_else(|| "unknown".to_string());
+            .unwrap_or(MiPlayDeviceKind::Unknown);
         let control_port = if hint == "miplay" && record.port != 0 {
             record.port
         } else {
             CONTROL_PORT
         };
         let id = format!("{}|{}", hint, record.instance_name);
+        let protocol = if hint == "mi-connect" {
+            MiPlayProtocol::MiConnect
+        } else {
+            MiPlayProtocol::MiPlay
+        };
         found.insert(
             ip_key,
             MiPlayDevice {
@@ -794,20 +800,20 @@ fn merge_records(
                 kind,
                 ip: ip.to_string(),
                 control_port,
-                protocol: hint.to_string(),
+                protocol,
             },
         );
     }
 }
 
-fn device_kind_name(value: &str) -> String {
+fn device_kind_name(value: &str) -> MiPlayDeviceKind {
     match value.trim() {
-        "2" => "television".to_string(),
-        "4" => "speaker".to_string(),
-        "5" => "vehicle".to_string(),
-        "16" => "display_speaker".to_string(),
-        "18" => "tablet".to_string(),
-        other => format!("device_{}", other),
+        "2" => MiPlayDeviceKind::Television,
+        "4" => MiPlayDeviceKind::Speaker,
+        "5" => MiPlayDeviceKind::Vehicle,
+        "16" => MiPlayDeviceKind::DisplaySpeaker,
+        "18" => MiPlayDeviceKind::Tablet,
+        _ => MiPlayDeviceKind::Unknown,
     }
 }
 
@@ -821,10 +827,10 @@ fn merge_dlna_device(found: &mut BTreeMap<String, MiPlayDevice>, renderer: DlnaR
         MiPlayDevice {
             id: format!("dlna|{}", key),
             name: renderer.name,
-            kind: "renderer".to_string(),
+            kind: MiPlayDeviceKind::Renderer,
             ip: key,
             control_port: 0,
-            protocol: "dlna".to_string(),
+            protocol: MiPlayProtocol::Dlna,
         },
     );
 }
@@ -854,7 +860,7 @@ fn sender_worker(
     rx: Receiver<SenderCommand>,
     cancel: Arc<AtomicBool>,
 ) -> Result<(), MiPlayFailure> {
-    if target.protocol == "dlna" {
+    if target.protocol == MiPlayProtocol::Dlna {
         let result = run_dlna_sender(&inner, generation, target, rx, cancel);
         finish_sender(&inner, generation, result);
         return Ok(());
@@ -1419,8 +1425,8 @@ fn receiver_worker(
                     data.snapshot.phase = MiPlayPhase::Receiving;
                     data.snapshot.last_error = None;
                     if let Some(receiver) = data.snapshot.receiver.as_mut() {
-                        if receiver.stage.is_empty() || receiver.stage == "starting" {
-                            receiver.stage = "receiver_ready".to_string();
+                        if receiver.stage.is_starting() {
+                            receiver.stage = MiPlayReceiverStage::ReceiverReady;
                         }
                     }
                     true
@@ -1522,26 +1528,28 @@ fn handle_receiver_event(inner: &Arc<Inner>, generation: u64, value: serde_json:
         let mut changed = false;
         match event_name {
             "receiver_ready" => {
-                receiver.stage = "receiver_ready".to_string();
+                receiver.stage = MiPlayReceiverStage::ReceiverReady;
                 receiver.connected = false;
                 receiver.playable = false;
                 changed = true;
             }
             "interconnect_stage" => {
-                if let Some(stage) = value.get("stage").and_then(serde_json::Value::as_str) {
-                    receiver.stage = stage.to_string();
-                    receiver.connected = stage != "transport_disconnected" && !stage.is_empty();
+                if let Some(stage_value) = value.get("stage").and_then(serde_json::Value::as_str) {
+                    let stage = MiPlayReceiverStage::from_event(stage_value);
+                    receiver.stage = stage;
+                    receiver.connected = stage != MiPlayReceiverStage::TransportDisconnected
+                        && stage != MiPlayReceiverStage::Unknown;
                     receiver.playable = value
                         .get("playable")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false)
-                        || stage == "media_session_established";
-                    if stage == "transport_disconnected" {
+                        || stage == MiPlayReceiverStage::MediaSessionEstablished;
+                    if stage == MiPlayReceiverStage::TransportDisconnected {
                         receiver.playing = false;
                         receiver.session_active = false;
                         receiver.playable = false;
-                        if receiver.protocol == "miplay" {
-                            receiver.protocol.clear();
+                        if receiver.protocol == MiPlayProtocol::MiPlay {
+                            receiver.protocol = MiPlayProtocol::Unknown;
                         }
                         receiver.remote = None;
                         receiver.source_name = None;
@@ -1556,9 +1564,9 @@ fn handle_receiver_event(inner: &Arc<Inner>, generation: u64, value: serde_json:
                     if let Some(remote) = value.get("remote").and_then(serde_json::Value::as_str) {
                         receiver.remote = Some(remote.to_string());
                     }
-                    if stage == "media_session_established" {
+                    if stage == MiPlayReceiverStage::MediaSessionEstablished {
                         clear_error = true;
-                        receiver.protocol = "miplay".to_string();
+                        receiver.protocol = MiPlayProtocol::MiPlay;
                         takeover = true;
                     }
                     changed = true;
@@ -1610,10 +1618,10 @@ fn handle_receiver_event(inner: &Arc<Inner>, generation: u64, value: serde_json:
                     receiver.playing = false;
                 }
                 if receiver.playing || receiver.session_active {
-                    receiver.protocol = "miplay".to_string();
+                    receiver.protocol = MiPlayProtocol::MiPlay;
                     takeover = true;
-                } else if receiver.protocol == "miplay" {
-                    receiver.protocol.clear();
+                } else if receiver.protocol == MiPlayProtocol::MiPlay {
+                    receiver.protocol = MiPlayProtocol::Unknown;
                 }
                 changed = true;
             }
@@ -1630,7 +1638,7 @@ fn handle_receiver_event(inner: &Arc<Inner>, generation: u64, value: serde_json:
             "stream_started" => {
                 receiver.session_active = true;
                 receiver.playable = true;
-                receiver.protocol = "miplay".to_string();
+                receiver.protocol = MiPlayProtocol::MiPlay;
                 takeover = true;
                 clear_error = true;
                 changed = true;
@@ -1639,8 +1647,8 @@ fn handle_receiver_event(inner: &Arc<Inner>, generation: u64, value: serde_json:
                 receiver.playing = false;
                 receiver.session_active = false;
                 receiver.playable = false;
-                if receiver.protocol == "miplay" {
-                    receiver.protocol.clear();
+                if receiver.protocol == MiPlayProtocol::MiPlay {
+                    receiver.protocol = MiPlayProtocol::Unknown;
                 }
                 changed = true;
             }
@@ -1699,7 +1707,7 @@ fn handle_airplay_event(
         let Some(receiver) = data.snapshot.receiver.as_mut() else {
             return;
         };
-        let miplay_active = receiver.protocol == "miplay"
+        let miplay_active = receiver.protocol == MiPlayProtocol::MiPlay
             && (receiver.playable || receiver.playing || receiver.session_active);
         if miplay_active && !matches!(event_type, "error" | "command_result") {
             return;
@@ -1709,14 +1717,15 @@ fn handle_airplay_event(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
         let protocol = match source {
-            "airplay" | "dlna" => source,
-            _ => "",
+            "airplay" => MiPlayProtocol::AirPlay,
+            "dlna" => MiPlayProtocol::Dlna,
+            _ => MiPlayProtocol::Unknown,
         };
         let mut changed = false;
         match event_type {
             "receiver_ready" => {
-                if receiver.stage.is_empty() || receiver.stage == "starting" {
-                    receiver.stage = "receiver_ready".to_string();
+                if receiver.stage.is_starting() {
+                    receiver.stage = MiPlayReceiverStage::ReceiverReady;
                     changed = true;
                 }
             }
@@ -1724,13 +1733,13 @@ fn handle_airplay_event(
                 if let Some(state) = value.get("state").and_then(serde_json::Value::as_str) {
                     match state {
                         "started" | "ready" => {
-                            if receiver.stage.is_empty() || receiver.stage == "starting" {
-                                receiver.stage = "receiver_ready".to_string();
+                            if receiver.stage.is_starting() {
+                                receiver.stage = MiPlayReceiverStage::ReceiverReady;
                                 changed = true;
                             }
                         }
                         "stopped" => {
-                            if receiver.protocol != "miplay"
+                            if receiver.protocol != MiPlayProtocol::MiPlay
                                 && (receiver.playing
                                     || receiver.session_active
                                     || receiver.connected)
@@ -1739,8 +1748,8 @@ fn handle_airplay_event(
                                 receiver.session_active = false;
                                 receiver.playable = false;
                                 receiver.connected = false;
-                                receiver.protocol.clear();
-                                receiver.stage = "receiver_ready".to_string();
+                                receiver.protocol = MiPlayProtocol::Unknown;
+                                receiver.stage = MiPlayReceiverStage::ReceiverReady;
                                 changed = true;
                             }
                         }
@@ -1749,8 +1758,8 @@ fn handle_airplay_event(
                 }
             }
             "client_connected" => {
-                receiver.protocol = "airplay".to_string();
-                receiver.stage = "transport_connected".to_string();
+                receiver.protocol = MiPlayProtocol::AirPlay;
+                receiver.stage = MiPlayReceiverStage::TransportConnected;
                 receiver.connected = true;
                 receiver.session_active = false;
                 receiver.playable = false;
@@ -1760,38 +1769,40 @@ fn handle_airplay_event(
                 changed = true;
             }
             "client_disconnected" => {
-                if receiver.protocol == "airplay" || receiver.protocol.is_empty() {
+                if receiver.protocol == MiPlayProtocol::AirPlay
+                    || receiver.protocol == MiPlayProtocol::Unknown
+                {
                     receiver.playing = false;
                     receiver.session_active = false;
                     receiver.playable = false;
                     receiver.connected = false;
-                    receiver.protocol.clear();
+                    receiver.protocol = MiPlayProtocol::Unknown;
                     receiver.remote = None;
-                    receiver.stage = "transport_disconnected".to_string();
+                    receiver.stage = MiPlayReceiverStage::TransportDisconnected;
                     changed = true;
                 }
             }
-            "stream_started" if !protocol.is_empty() => {
-                receiver.protocol = protocol.to_string();
-                receiver.stage = "media_session_established".to_string();
+            "stream_started" if protocol != MiPlayProtocol::Unknown => {
+                receiver.protocol = protocol;
+                receiver.stage = MiPlayReceiverStage::MediaSessionEstablished;
                 receiver.connected = true;
                 receiver.session_active = true;
                 receiver.playable = true;
                 clear_error = true;
                 changed = true;
             }
-            "stream_stopped" if !protocol.is_empty() => {
-                if receiver.protocol.is_empty() || receiver.protocol == protocol {
+            "stream_stopped" if protocol != MiPlayProtocol::Unknown => {
+                if receiver.protocol == MiPlayProtocol::Unknown || receiver.protocol == protocol {
                     receiver.playing = false;
                     receiver.session_active = false;
                     receiver.playable = false;
-                    receiver.protocol.clear();
+                    receiver.protocol = MiPlayProtocol::Unknown;
                     changed = true;
                 }
             }
-            "dlna_media" if protocol == "dlna" => {
-                receiver.protocol = "dlna".to_string();
-                receiver.stage = "media_session_established".to_string();
+            "dlna_media" if protocol == MiPlayProtocol::Dlna => {
+                receiver.protocol = MiPlayProtocol::Dlna;
+                receiver.stage = MiPlayReceiverStage::MediaSessionEstablished;
                 receiver.connected = true;
                 receiver.session_active = true;
                 receiver.playable = true;
@@ -1822,8 +1833,8 @@ fn handle_airplay_event(
                 }
                 changed = true;
             }
-            "now_playing" if !protocol.is_empty() => {
-                receiver.protocol = protocol.to_string();
+            "now_playing" if protocol != MiPlayProtocol::Unknown => {
+                receiver.protocol = protocol;
                 if let Some(title) = value.get("title").and_then(serde_json::Value::as_str) {
                     receiver.title = (!title.is_empty()).then(|| title.to_string());
                 }
@@ -1839,7 +1850,7 @@ fn handle_airplay_event(
                 }
                 changed = true;
             }
-            "cover_art" if !protocol.is_empty() => {
+            "cover_art" if protocol != MiPlayProtocol::Unknown => {
                 if let Some(path) = value.get("path").and_then(serde_json::Value::as_str) {
                     receiver.artwork = (!path.is_empty()).then(|| path.to_string());
                     changed = true;
@@ -1856,8 +1867,9 @@ fn handle_airplay_event(
                 }
             }
             "progress" => {
-                if !protocol.is_empty()
-                    && (receiver.protocol.is_empty() || receiver.protocol == protocol)
+                if protocol != MiPlayProtocol::Unknown
+                    && (receiver.protocol == MiPlayProtocol::Unknown
+                        || receiver.protocol == protocol)
                 {
                     if let Some(position) =
                         value.get("position_ms").and_then(serde_json::Value::as_u64)
@@ -1872,8 +1884,8 @@ fn handle_airplay_event(
                     changed = true;
                 }
             }
-            "playback_state" if !protocol.is_empty() => {
-                receiver.protocol = protocol.to_string();
+            "playback_state" if protocol != MiPlayProtocol::Unknown => {
+                receiver.protocol = protocol;
                 receiver.playing = value
                     .get("playing")
                     .and_then(serde_json::Value::as_bool)
@@ -1887,18 +1899,20 @@ fn handle_airplay_event(
                     .get("rate")
                     .and_then(serde_json::Value::as_f64)
                     .unwrap_or(0.0);
-                receiver.protocol = "dlna".to_string();
+                receiver.protocol = MiPlayProtocol::Dlna;
                 receiver.playing = rate > 0.0;
                 receiver.session_active = true;
                 receiver.playable = true;
                 changed = true;
             }
             "dlna_stop" => {
-                if receiver.protocol.is_empty() || receiver.protocol == "dlna" {
+                if receiver.protocol == MiPlayProtocol::Unknown
+                    || receiver.protocol == MiPlayProtocol::Dlna
+                {
                     receiver.playing = false;
                     receiver.session_active = false;
                     receiver.playable = false;
-                    receiver.protocol.clear();
+                    receiver.protocol = MiPlayProtocol::Unknown;
                     changed = true;
                 }
             }
@@ -1911,26 +1925,27 @@ fn handle_airplay_event(
             }
             "source_takeover" => {
                 if let Some(next_source) = value.get("source").and_then(serde_json::Value::as_str) {
-                    if next_source == "airplay" || next_source == "dlna" {
-                        receiver.protocol = next_source.to_string();
+                    let next = MiPlayProtocol::from_source(next_source);
+                    if matches!(next, MiPlayProtocol::AirPlay | MiPlayProtocol::Dlna) {
+                        receiver.protocol = next;
                         changed = true;
                     }
                 }
             }
-            "remote_control_available" if !protocol.is_empty() => {
-                receiver.protocol = protocol.to_string();
+            "remote_control_available" if protocol != MiPlayProtocol::Unknown => {
+                receiver.protocol = protocol;
                 receiver.playable = true;
                 changed = true;
             }
-            "remote_control_unavailable" if !protocol.is_empty() => {
-                if receiver.protocol.is_empty() || receiver.protocol == protocol {
+            "remote_control_unavailable" if protocol != MiPlayProtocol::Unknown => {
+                if receiver.protocol == MiPlayProtocol::Unknown || receiver.protocol == protocol {
                     receiver.playable = false;
                     changed = true;
                 }
             }
             "dlna_ready" => {
-                if receiver.stage.is_empty() || receiver.stage == "starting" {
-                    receiver.stage = "receiver_ready".to_string();
+                if receiver.stage.is_starting() {
+                    receiver.stage = MiPlayReceiverStage::ReceiverReady;
                     changed = true;
                 }
             }
@@ -2042,10 +2057,10 @@ mod tests {
         );
         merge_records(&mut found, "_mi-connect._udp.local.", &[mi_connect]);
         let device = found.values().next().expect("应有设备");
-        assert_eq!(device.protocol, "miplay");
+        assert_eq!(device.protocol, MiPlayProtocol::MiPlay);
         assert_eq!(device.control_port, 8899);
         assert_eq!(device.name, "客厅音箱");
-        assert_eq!(device.kind, "speaker");
+        assert_eq!(device.kind, MiPlayDeviceKind::Speaker);
     }
 
     #[test]
@@ -2114,7 +2129,7 @@ mod tests {
             },
         );
         assert_eq!(found.len(), 1);
-        assert_eq!(found[&ip.to_string()].protocol, "miplay");
+        assert_eq!(found[&ip.to_string()].protocol, MiPlayProtocol::MiPlay);
         let other = Ipv4Addr::new(192, 168, 1, 31);
         merge_dlna_device(
             &mut found,
@@ -2124,7 +2139,7 @@ mod tests {
                 control_url: "http://192.168.1.31/avt".to_string(),
             },
         );
-        assert_eq!(found[&other.to_string()].protocol, "dlna");
+        assert_eq!(found[&other.to_string()].protocol, MiPlayProtocol::Dlna);
         assert_eq!(found[&other.to_string()].name, "DLNA 音响");
     }
 
@@ -2142,7 +2157,10 @@ mod tests {
             1,
             serde_json::json!({"type":"playback_state","source":"airplay","playing":true}),
         );
-        assert_eq!(manager.snapshot().receiver.unwrap().protocol, "airplay");
+        assert_eq!(
+            manager.snapshot().receiver.unwrap().protocol,
+            MiPlayProtocol::AirPlay
+        );
         handle_receiver_event(
             &manager.inner,
             1,
@@ -2154,7 +2172,7 @@ mod tests {
             serde_json::json!({"event":"playback_state","playing":true,"session_active":true}),
         );
         let state = manager.snapshot().receiver.unwrap();
-        assert_eq!(state.protocol, "miplay");
+        assert_eq!(state.protocol, MiPlayProtocol::MiPlay);
         assert!(state.playing);
         handle_receiver_event(
             &manager.inner,
@@ -2181,7 +2199,7 @@ mod tests {
             serde_json::json!({"type":"now_playing","source":"airplay","title":"AirPlay Track"}),
         );
         let state = manager.snapshot().receiver.unwrap();
-        assert_eq!(state.protocol, "airplay");
+        assert_eq!(state.protocol, MiPlayProtocol::AirPlay);
         assert_eq!(state.title.as_deref(), Some("AirPlay Track"));
     }
 }

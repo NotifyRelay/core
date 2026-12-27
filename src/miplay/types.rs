@@ -12,6 +12,87 @@ pub enum MiPlayPhase {
     Error,
 }
 
+/// 发现到的音频设备类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
+pub enum MiPlayDeviceKind {
+    Speaker,
+    Television,
+    DisplaySpeaker,
+    Tablet,
+    Vehicle,
+    Renderer,
+    #[default]
+    Unknown,
+}
+
+/// 音频承载体协议。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
+pub enum MiPlayProtocol {
+    #[default]
+    Unknown,
+    MiPlay,
+    MiConnect,
+    AirPlay,
+    Dlna,
+}
+
+impl MiPlayProtocol {
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::MiPlay => "miplay",
+            Self::MiConnect => "mi-connect",
+            Self::AirPlay => "airplay",
+            Self::Dlna => "dlna",
+            Self::Unknown => "",
+        }
+    }
+
+    pub fn from_source(value: &str) -> Self {
+        match value {
+            "miplay" => Self::MiPlay,
+            "mi-connect" => Self::MiConnect,
+            "airplay" => Self::AirPlay,
+            "dlna" => Self::Dlna,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// 接收端当前阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
+pub enum MiPlayReceiverStage {
+    #[default]
+    Unknown,
+    Starting,
+    ReceiverReady,
+    TransportConnected,
+    SecureChannelEstablished,
+    IdentityExchanged,
+    CapabilitiesExchanged,
+    MediaSessionEstablished,
+    TransportDisconnected,
+}
+
+impl MiPlayReceiverStage {
+    pub const fn is_starting(self) -> bool {
+        matches!(self, Self::Starting | Self::Unknown)
+    }
+
+    pub fn from_event(value: &str) -> Self {
+        match value {
+            "starting" => Self::Starting,
+            "receiver_ready" => Self::ReceiverReady,
+            "transport_connected" => Self::TransportConnected,
+            "secure_channel_established" => Self::SecureChannelEstablished,
+            "identity_exchanged" => Self::IdentityExchanged,
+            "capabilities_exchanged" => Self::CapabilitiesExchanged,
+            "media_session_established" => Self::MediaSessionEstablished,
+            "transport_disconnected" => Self::TransportDisconnected,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// 事件类别；事件记录按类别携带对应字段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum MiPlayEventKind {
@@ -60,10 +141,10 @@ impl std::fmt::Display for MiPlayFailure {
 pub struct MiPlayDevice {
     pub id: String,
     pub name: String,
-    pub kind: String,
+    pub kind: MiPlayDeviceKind,
     pub ip: String,
     pub control_port: u16,
-    pub protocol: String,
+    pub protocol: MiPlayProtocol,
 }
 
 /// 协商后由发送端生成的音频格式。
@@ -87,8 +168,8 @@ pub struct MiPlayReceiverConfig {
 /// 接收端对外可观察状态。
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct MiPlayReceiverState {
-    pub stage: String,
-    pub protocol: String,
+    pub stage: MiPlayReceiverStage,
+    pub protocol: MiPlayProtocol,
     pub connected: bool,
     pub playable: bool,
     pub playing: bool,
@@ -109,8 +190,8 @@ pub struct MiPlayReceiverState {
 impl Default for MiPlayReceiverState {
     fn default() -> Self {
         Self {
-            stage: String::new(),
-            protocol: String::new(),
+            stage: MiPlayReceiverStage::Unknown,
+            protocol: MiPlayProtocol::Unknown,
             connected: false,
             playable: false,
             playing: false,
