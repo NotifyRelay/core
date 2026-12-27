@@ -8,10 +8,11 @@ use std::sync::Arc;
 
 use crate::SafeContext;
 
-mod callbacks;
+pub(crate) mod callbacks;
 mod file;
 mod json;
 mod media;
+mod miplay;
 mod notify;
 mod pairing;
 mod send;
@@ -29,6 +30,7 @@ pub use self::util::*;
 #[derive(uniffi::Object)]
 pub struct Core {
     ptr: usize,
+    miplay: Arc<crate::miplay::MiPlayManager>,
 }
 
 unsafe impl Send for Core {}
@@ -86,8 +88,32 @@ impl Core {
     /// 供集成测试以隔离上下文驱动同一套导出接口，生产路径使用 [`Core::new`]。
     #[doc(hidden)]
     pub fn attach_context(ptr: usize) -> Arc<Self> {
-        Arc::new(Self { ptr })
+        let miplay = create_miplay_manager(ptr);
+        Arc::new(Self { ptr, miplay })
     }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.miplay.shutdown();
+    }
+}
+
+fn create_miplay_manager(ptr: usize) -> Arc<crate::miplay::MiPlayManager> {
+    let sink: crate::miplay::ConfigSink = Arc::new(move |key: &str, value: String| {
+        let ctx = unsafe { &*(ptr as *const SafeContext) };
+        let Ok(mut guard) = ctx.lock() else {
+            return;
+        };
+        guard.ensure_persistence_loaded();
+        let Some(store) = guard.persistence.as_ref() else {
+            return;
+        };
+        if let Err(error) = store.save_config_value(key, &value) {
+            log::warn!("MiPlay 配置保存失败: {}", error);
+        }
+    });
+    Arc::new(crate::miplay::MiPlayManager::new(Some(sink)))
 }
 
 #[uniffi::export]
@@ -98,7 +124,9 @@ impl Core {
     #[uniffi::constructor]
     pub fn new() -> Arc<Self> {
         let ptr = crate::service::create_context();
-        Arc::new(Self { ptr: ptr as usize })
+        let ptr = ptr as usize;
+        let miplay = create_miplay_manager(ptr);
+        Arc::new(Self { ptr, miplay })
     }
 
     /// 构建版本（git 短哈希；工作区有改动时带 `-dirty`）。
@@ -117,6 +145,7 @@ impl Core {
     /// 调用在上下文锁被阻塞占用时依然立即返回，用于从中枢卡死中恢复。
     /// 恢复正常工作需由平台侧重新创建核心实例。
     pub fn request_shutdown(&self) {
+        self.miplay.shutdown();
         if crate::lifecycle::request_shutdown() {
             log::warn!("核心: 已请求关停");
         }

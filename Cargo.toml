@@ -5,6 +5,7 @@ name = "notify-relay-core"
 # 2.0.0：导出层改为 record/enum，线协议报文改由 Rust 序列化；平台侧接口与报文消费口径同时变化。
 version = "2.0.0"
 edition = "2021"
+license = "AGPL-3.0-only"
 
 [lib]
 crate-type = ["cdylib", "lib"]
@@ -25,10 +26,7 @@ rand = "0.8"
 log = "0.4"
 libc = "0.2"
 socket2 = "0.5"
-ruopus = "0.1"
-rtp = "0.14"
 bytes = "1"
-webrtc-util = "0.12"
 local-ip-address = "0.6"
 strsim = "0.11"
 parking_lot = "0.12"
@@ -48,6 +46,12 @@ futures-util = "0.3.34"
 x509-parser = "0.18.1"
 # 归档：仅用 Stored（不压缩），故关闭默认 feature 以避开 deflate/bzip2/zstd/xz 编解码依赖
 zip = { version = "9", default-features = false }
+rusty_aac = "2.3.1"
+miplay-core = { path = "third_party/MiPlayOut/miplay-core" }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "android"))'.dependencies]
+fusionplay-miplay-sdk = { path = "third_party/MiPlayOn/src/FusionPlay.MiPlaySdk" }
+airplay-receiver-core = { path = "third_party/MiPlayOn/src/AirPlayReceiver.Core" }
 
 [dev-dependencies]
 env_logger = "0.11"

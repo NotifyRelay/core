@@ -417,6 +417,33 @@ impl Persistence {
         Ok(())
     }
 
+    /// 读取 app_config 中的字符串值。
+    pub fn get_config_value(&self, key: &str) -> Option<String> {
+        self.db
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .query_row(
+                "SELECT value FROM app_config WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .ok()
+            .filter(|value: &String| !value.is_empty())
+    }
+
+    /// 写入 app_config 中的字符串值。
+    pub fn save_config_value(&self, key: &str, value: &str) -> Result<(), String> {
+        self.db
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .execute(
+                "INSERT OR REPLACE INTO app_config (key, value) VALUES (?1, ?2)",
+                rusqlite::params![key, value],
+            )
+            .map_err(|e| format!("保存配置失败: {}", e))?;
+        Ok(())
+    }
+
     // ============================================================
     //  设备行
     // ============================================================

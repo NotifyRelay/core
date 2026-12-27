@@ -1,4 +1,4 @@
-//! 音频、剪贴板、状态合并与应用同步的导出实现。
+//! 剪贴板、状态合并与应用同步的导出实现。
 
 use super::json::{str_or_empty, str_or_null};
 use super::types::*;
@@ -6,42 +6,6 @@ use super::Core;
 
 #[uniffi::export]
 impl Core {
-    // ===== 音频 =====
-
-    /// 启动音频流。`direction` 为 `send` 或 `recv`。
-    pub fn audio_start(
-        &self,
-        direction: String,
-        port: i32,
-        sample_rate: i32,
-        channels: i32,
-        remote_uuid: String,
-    ) -> i32 {
-        crate::audio_stream::start(
-            self.ctx(),
-            &direction,
-            port,
-            sample_rate,
-            channels,
-            &remote_uuid,
-        )
-    }
-
-    /// 写入一帧 PCM 数据。
-    pub fn audio_write_frame(&self, pcm_data: Vec<u8>) -> i32 {
-        crate::audio_stream::write_pcm_frame(self.ctx(), &pcm_data)
-    }
-
-    /// 停止音频流。
-    pub fn audio_stop(&self) -> i32 {
-        crate::audio_stream::stop_stream(self.ctx())
-    }
-
-    /// 音频流是否活跃。
-    pub fn audio_is_active(&self) -> bool {
-        crate::audio_stream::is_active(self.ctx())
-    }
-
     // ===== 剪贴板 =====
 
     /// 剪贴板内容变更：构造并发送到指定目标设备集合。

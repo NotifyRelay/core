@@ -2,8 +2,6 @@
 
 pub mod api;
 mod app_sync;
-pub mod audio_codec;
-pub mod audio_stream;
 mod clipboard;
 pub mod crypto;
 mod dedup;
@@ -16,6 +14,7 @@ pub mod handle;
 mod heartbeat;
 pub mod lifecycle;
 mod log_bridge;
+pub mod miplay;
 mod models;
 mod network;
 mod notify_forward;
@@ -52,7 +51,6 @@ pub struct CoreContext {
     pub router: router::Router,
     pub heartbeat: heartbeat::HeartbeatState,
     pub discovery: discovery::DiscoveryState,
-    pub audio: Arc<Mutex<audio_stream::AudioStreamState>>,
     pub network: network::NetworkState,
     /// QUIC 传输层（方案 B）：Arc 共享，便于「锁内取句柄、锁外发送」避免持锁做 I/O
     pub quic: Option<std::sync::Arc<quic::QuicTransport>>,
@@ -199,7 +197,6 @@ impl CoreContext {
             router: router::Router::new(),
             heartbeat: heartbeat::HeartbeatState::new(),
             discovery: discovery::DiscoveryState::new(),
-            audio: Arc::new(Mutex::new(audio_stream::AudioStreamState::new())),
             network: network::NetworkState::new(),
             quic: None,
             dedup: Arc::new(Mutex::new(dedup::DedupState::new())),
@@ -463,6 +460,21 @@ impl CoreContext {
             info.updated_at = dev.updated_at;
         }
         true
+    }
+
+    /// 打开或创建私有库，供本机持久化数据写入。
+    pub fn ensure_persistence_for_write(
+        &mut self,
+    ) -> Result<&mut persistence::Persistence, String> {
+        self.ensure_persistence_loaded();
+        if self.persistence.is_none() {
+            let store = self
+                .open_persistence()
+                .ok_or_else(|| "无法打开核心私有数据库".to_string())?;
+            self.persistence = Some(store);
+            self.persistence_loaded = true;
+        }
+        Ok(self.persistence.as_mut().expect("persistence 已在上方建立"))
     }
 
     /// 读取接口前的自动落盘：dirty 且持久化已激活时打开库并写入 uuid/state/设备行

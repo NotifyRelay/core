@@ -1,7 +1,7 @@
 //! 回调接口：平台侧实现 [`CoreCallbacks`]，本层把它装配成内部闭包。
 //!
-//! 实现方式：trait 对象存入全局 `OnceLock`，再为 `router` / `audio_stream`
-//! 安装闭包；内部调用点无需改动。
+//! 实现方式：trait 对象存入全局 `OnceLock`，再为 `router` 安装闭包；
+//! MiPlay 事件由管理器调用本模块转发。
 
 use std::sync::{Arc, OnceLock};
 
@@ -60,11 +60,8 @@ pub trait CoreCallbacks: Send + Sync {
         ip: String,
     );
 
-    /// 音频数据帧（PCM，16 位小端）。
-    fn on_audio_data(&self, device_uuid: String, pcm: Vec<u8>, sample_rate: i32, channels: i32);
-
-    /// 音频事件。
-    fn on_audio_event(&self, device_uuid: String, event: String, data: String);
+    /// MiPlay 音频状态与事件。
+    fn on_miplay_event(&self, event: crate::miplay::MiPlayEvent);
 
     /// 日志输出。
     fn on_log(&self, level: i32, message: String);
@@ -84,7 +81,6 @@ impl Core {
 
         install_log_forwarder();
         self.install_router_callbacks();
-        self.install_audio_callbacks();
     }
 }
 
@@ -173,28 +169,12 @@ impl Core {
             },
         ));
     }
+}
 
-    fn install_audio_callbacks(&self) {
-        let Ok(guard) = self.ctx().lock() else {
-            return;
-        };
-        let data_cb = Arc::new(
-            |device_uuid: &str, pcm: &[u8], sample_rate: i32, channels: i32| {
-                if let Some(cb) = callbacks() {
-                    cb.on_audio_data(device_uuid.to_string(), pcm.to_vec(), sample_rate, channels);
-                }
-            },
-        );
-        let event_cb = Arc::new(|device_uuid: &str, event: &str, data: &str| {
-            if let Some(cb) = callbacks() {
-                cb.on_audio_event(device_uuid.to_string(), event.to_string(), data.to_string());
-            }
-        });
-        let audio_result = guard.audio.lock();
-        if let Ok(mut audio) = audio_result {
-            audio.on_data = Some(data_cb);
-            audio.on_event = Some(event_cb);
-        }
+/// 把 MiPlay 管理器事件转交给已登记的平台回调。
+pub(crate) fn emit_miplay_event(event: crate::miplay::MiPlayEvent) {
+    if let Some(callback) = callbacks() {
+        callback.on_miplay_event(event);
     }
 }
 

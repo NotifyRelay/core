@@ -1,0 +1,8 @@
+[submodule "third_party/MiPlayOut"]
+	path = third_party/MiPlayOut
+	url = https://github.com/xzy-nine-common/MiPlayOut.git
+	branch = main
+[submodule "third_party/MiPlayOn"]
+	path = third_party/MiPlayOn
+	url = https://github.com/xzy-nine-common/MiPlayOn.git
+	branch = custom
