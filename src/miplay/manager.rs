@@ -107,7 +107,7 @@ impl MiPlayManager {
         {
             let mut data = lock_data(&self.inner);
             match data.snapshot.phase {
-                MiPlayPhase::Idle => {}
+                MiPlayPhase::Idle | MiPlayPhase::Error => {}
                 MiPlayPhase::Discovering => return None,
                 _ => return Some(busy_failure()),
             }
@@ -166,7 +166,7 @@ impl MiPlayManager {
         let target = {
             let data = lock_data(&self.inner);
             match data.snapshot.phase {
-                MiPlayPhase::Idle | MiPlayPhase::Discovering => {}
+                MiPlayPhase::Idle | MiPlayPhase::Discovering | MiPlayPhase::Error => {}
                 _ => return Some(busy_failure()),
             }
             data.snapshot
@@ -190,7 +190,7 @@ impl MiPlayManager {
         {
             let mut data = lock_data(&self.inner);
             match data.snapshot.phase {
-                MiPlayPhase::Idle => {}
+                MiPlayPhase::Idle | MiPlayPhase::Error => {}
                 MiPlayPhase::Discovering => {
                     if let Some(cancel) = data.discovery_cancel.take() {
                         cancel.store(true, Ordering::Release);
@@ -241,7 +241,7 @@ impl MiPlayManager {
         channels: u16,
         pcm16_le: Vec<u8>,
     ) -> Option<MiPlayFailure> {
-        if !(8000..=96000).contains(&sample_rate) {
+        if !(8000..=192000).contains(&sample_rate) {
             return Some(MiPlayFailure::new("invalid_audio", "不支持的采集采样率"));
         }
         if channels != 1 && channels != 2 {
@@ -996,10 +996,22 @@ fn sender_worker(
                 if !paused {
                     let state = engine.stats().state;
                     if state != EngineState::Streaming as u32 {
-                        return Err(MiPlayFailure::new(
-                            "sender_interrupted",
-                            "MiPlay 媒体会话已中断",
-                        ));
+                        let stats = engine.stats();
+                        let detail = engine.last_error();
+                        let dropped = lock_data(&inner).snapshot.dropped_audio_chunks;
+                        log::warn!(
+                            "MiPlay 媒体流中断: detail={detail} frames={} bytes={} dropped={} queue={}",
+                            stats.rtp_frames,
+                            stats.wire_bytes,
+                            dropped,
+                            queue.len()
+                        );
+                        let message = if detail.is_empty() {
+                            "MiPlay 媒体会话已中断".to_string()
+                        } else {
+                            format!("MiPlay 媒体会话已中断: {detail}")
+                        };
+                        return Err(MiPlayFailure::new("sender_interrupted", message));
                     }
                     push_frame(
                         &engine,
@@ -1393,6 +1405,11 @@ fn finish_sender(inner: &Arc<Inner>, generation: u64, result: Result<(), MiPlayF
                 ));
             }
             Err(failure) => {
+                log::warn!(
+                    "MiPlay 发送失败: code={} message={}",
+                    failure.code,
+                    failure.message
+                );
                 data.snapshot.phase = MiPlayPhase::Error;
                 data.snapshot.last_error = Some(failure.clone());
                 events.push(phase_event(
@@ -1673,6 +1690,7 @@ fn handle_receiver_event(inner: &Arc<Inner>, generation: u64, value: serde_json:
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("接收端运行错误");
                 let failure = MiPlayFailure::new(code, message);
+                log::warn!("MiPlay 接收端错误: code={} message={}", code, message);
                 data.snapshot.last_error = Some(failure.clone());
                 events.push(error_event(data.snapshot.phase, failure));
             }
@@ -2095,6 +2113,35 @@ mod tests {
         };
         let failure = manager.start_send_target(target);
         assert!(failure.is_none(), "已保存目标应可开始发送");
+        assert_eq!(manager.snapshot().phase, MiPlayPhase::Connecting);
+        manager.stop_send();
+    }
+
+    #[test]
+    fn manager_recovers_from_error_phase() {
+        let manager = MiPlayManager::new(None);
+        {
+            let mut data = lock_data(&manager.inner);
+            data.snapshot.phase = MiPlayPhase::Error;
+            data.snapshot.last_error = Some(MiPlayFailure::new("sender_timeout", "超时"));
+        }
+        assert!(manager.start_discovery().is_none());
+        assert_eq!(manager.snapshot().phase, MiPlayPhase::Discovering);
+        assert!(manager.snapshot().last_error.is_none());
+        manager.stop_discovery();
+        {
+            let mut data = lock_data(&manager.inner);
+            data.snapshot.phase = MiPlayPhase::Error;
+        }
+        let target = MiPlayDevice {
+            id: "miplay|retry".to_string(),
+            name: "重试设备".to_string(),
+            kind: MiPlayDeviceKind::Unknown,
+            ip: "127.0.0.1".to_string(),
+            control_port: 1,
+            protocol: MiPlayProtocol::MiPlay,
+        };
+        assert!(manager.start_send_target(target).is_none());
         assert_eq!(manager.snapshot().phase, MiPlayPhase::Connecting);
         manager.stop_send();
     }
