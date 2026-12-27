@@ -2,7 +2,8 @@
 
 use super::Core;
 use crate::miplay::{
-    MiPlayActionKind, MiPlayFailure, MiPlayIdentity, MiPlayReceiverConfig, MiPlaySnapshot,
+    MiPlayActionKind, MiPlayDevice, MiPlayFailure, MiPlayIdentity, MiPlayReceiverConfig,
+    MiPlaySnapshot,
 };
 
 const IDENTITY_KEY: &str = "miplay_receiver_identity";
@@ -28,6 +29,11 @@ impl Core {
     /// 开始向选定 MiPlay 设备发送音频。
     pub fn miplay_send_start(&self, device_id: String) -> Option<MiPlayFailure> {
         self.miplay.start_send(&device_id)
+    }
+
+    /// 使用保存的设备快照开始发送音频。
+    pub fn miplay_send_start_target(&self, device: MiPlayDevice) -> Option<MiPlayFailure> {
+        self.miplay.start_send_target(device)
     }
 
     /// 写入采集到的 PCM16 小端数据。

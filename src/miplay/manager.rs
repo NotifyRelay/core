@@ -163,6 +163,29 @@ impl MiPlayManager {
     }
 
     pub fn start_send(&self, device_id: &str) -> Option<MiPlayFailure> {
+        let target = {
+            let data = lock_data(&self.inner);
+            match data.snapshot.phase {
+                MiPlayPhase::Idle | MiPlayPhase::Discovering => {}
+                _ => return Some(busy_failure()),
+            }
+            data.snapshot
+                .devices
+                .iter()
+                .find(|device| device.id == device_id)
+                .cloned()
+        };
+        let Some(target) = target else {
+            return Some(MiPlayFailure::new(
+                "invalid_device",
+                "未找到所选 MiPlay 设备",
+            ));
+        };
+        self.start_send_target(target)
+    }
+
+    /// 使用调用方保存的设备快照开始发送，不依赖当前发现列表。
+    pub fn start_send_target(&self, target: MiPlayDevice) -> Option<MiPlayFailure> {
         let event;
         {
             let mut data = lock_data(&self.inner);
@@ -175,18 +198,6 @@ impl MiPlayManager {
                 }
                 _ => return Some(busy_failure()),
             }
-            let Some(target) = data
-                .snapshot
-                .devices
-                .iter()
-                .find(|device| device.id == device_id)
-                .cloned()
-            else {
-                return Some(MiPlayFailure::new(
-                    "invalid_device",
-                    "未找到所选 MiPlay 设备",
-                ));
-            };
             data.generation = data.generation.wrapping_add(1);
             let generation = data.generation;
             let cancel = Arc::new(AtomicBool::new(false));
@@ -2069,6 +2080,23 @@ mod tests {
         let failure = manager.start_send("missing").expect("应拒绝未知目标");
         assert_eq!(failure.code, "invalid_device");
         assert_eq!(manager.snapshot().phase, MiPlayPhase::Idle);
+    }
+
+    #[test]
+    fn manager_accepts_saved_send_target() {
+        let manager = MiPlayManager::new(None);
+        let target = MiPlayDevice {
+            id: "miplay|saved".to_string(),
+            name: "保存的音箱".to_string(),
+            kind: MiPlayDeviceKind::Speaker,
+            ip: "127.0.0.1".to_string(),
+            control_port: 1,
+            protocol: MiPlayProtocol::MiPlay,
+        };
+        let failure = manager.start_send_target(target);
+        assert!(failure.is_none(), "已保存目标应可开始发送");
+        assert_eq!(manager.snapshot().phase, MiPlayPhase::Connecting);
+        manager.stop_send();
     }
 
     #[test]
