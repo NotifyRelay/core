@@ -1217,6 +1217,7 @@ dependencies = [
  "hkdf 0.12.4",
  "hmac 0.12.1",
  "if-addrs 0.15.0",
+ "log",
  "md-5",
  "oboe",
  "p256",

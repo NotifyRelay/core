@@ -67,7 +67,7 @@ enum SenderCommand {
     Stop,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SenderCodec {
     Lpcm,
     Aac,
@@ -895,6 +895,7 @@ fn sender_worker(
             .connect_control(target_ip, target.control_port)
             .map_err(|error| MiPlayFailure::new("sender_connect_failed", error))?;
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut sent_first_pcm = false;
         let stats = loop {
             if cancel.load(Ordering::Acquire) {
                 return Ok(());
@@ -987,6 +988,18 @@ fn sender_worker(
         let mut paused = false;
         let mut pts_us = 0u64;
         let mut next_tick = Instant::now() + frame_duration;
+        log::warn!(
+            "MiPlayOut NEGOTIATED codec={:?} sample_rate={} frame_samples={} frame_duration_us={} max_samples={} encrypted={} last_negotiation={}",
+            codec,
+            sample_rate,
+            frame_samples,
+            frame_duration.as_micros(),
+            max_samples,
+            stats.media_encrypted,
+            engine.last_negotiation()
+        );
+        let mut pushed_at = 0usize;
+        let mut out_chunks = 0usize;
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Ok(());
@@ -1022,6 +1035,22 @@ fn sender_worker(
                         codec,
                         pts_us,
                     )?;
+                    out_chunks += 1;
+                    if out_chunks <= 3 || out_chunks % 32 == 0 {
+                        let st = engine.stats();
+                        log::warn!(
+                            "MiPlayOut PUSH_FRAME idx={} pts_us={} queue={} pushed_pcm={} access_units={} rtp_frames={} wire_bytes={} encrypted={} bytes_per_frame={}",
+                            out_chunks,
+                            pts_us,
+                            queue.len(),
+                            pushed_at,
+                            st.access_units,
+                            st.rtp_frames,
+                            st.wire_bytes,
+                            st.media_encrypted,
+                            frame_samples * 4
+                        );
+                    }
                 }
                 pts_us = pts_us
                     .saturating_add((frame_samples as u64 * 1_000_000) / u64::from(sample_rate));
@@ -1042,6 +1071,23 @@ fn sender_worker(
                     if paused {
                         continue;
                     }
+                    if !sent_first_pcm {
+                        sent_first_pcm = true;
+                        let st = engine.stats();
+                        log::warn!(
+                            "MiPlayOut FIRST_PCM input_rate={} channels={} bytes={} queue_before={} target_rate={} codec={:?} state={} access_units={} rtp_frames={} wire_bytes={}",
+                            input_rate,
+                            channels,
+                            pcm.len(),
+                            queue.len(),
+                            sample_rate,
+                            codec,
+                            st.state,
+                            st.access_units,
+                            st.rtp_frames,
+                            st.wire_bytes
+                        );
+                    }
                     match append_pcm(
                         &mut queue,
                         &pcm,
@@ -1051,6 +1097,7 @@ fn sender_worker(
                         max_samples,
                     ) {
                         Ok(dropped) => {
+                            pushed_at += pcm.len() / 2;
                             if dropped {
                                 note_dropped(&inner, generation, 1);
                             }
