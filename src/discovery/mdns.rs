@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -126,11 +126,10 @@ impl MdnsDiscovery {
                             handle_resolved(ctx_ptr, &resolved);
                         }
                         Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
-                            log::debug!("mDNS 服务移除: {}", fullname);
                             handle_service_removed(ctx_ptr, &fullname);
                         }
                         Ok(ev) => {
-                            log::debug!("mDNS 其它事件: {:?}", ev);
+                            log_mdns_other_event(&ev);
                         }
                         Err(_) => continue,
                     }
@@ -211,10 +210,28 @@ fn handle_service_removed(ctx_ptr: usize, fullname: &str) {
     if let Ok(mut ips) = guard.device_ips.lock() {
         ips.remove(uuid);
     }
-    log::info!("mDNS 服务已下线，清理发现态: uuid={}", uuid);
+    log::info!("event=mdns_service_removed uuid={}", uuid);
+}
+
+/// 对业务相关的 mDNS 事件输出结构化字段；其余事件不转发第三方 Debug 串。
+fn log_mdns_other_event(ev: &ServiceEvent) {
+    match ev {
+        ServiceEvent::ServiceFound(_, fullname) => {
+            log::debug!("event=mdns_service_found fullname={}", fullname);
+        }
+        ServiceEvent::SearchStarted(service_type) => {
+            log::debug!("event=mdns_search_started service_type={}", service_type);
+        }
+        _ => {}
+    }
 }
 
 /// 处理一条已解析的对端服务记录。
+fn last_resolved() -> &'static Mutex<HashMap<String, (String, u16)>> {
+    static LAST_RESOLVED: OnceLock<Mutex<HashMap<String, (String, u16)>>> = OnceLock::new();
+    LAST_RESOLVED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn handle_resolved(ctx_ptr: usize, resolved: &mdns_sd::ResolvedService) {
     let Some(uuid) = resolved.txt_properties.get_property_val_str("uuid") else {
         log::debug!("mDNS 服务缺少 uuid 属性，忽略: {}", resolved.fullname);
@@ -256,7 +273,6 @@ fn handle_resolved(ctx_ptr: usize, resolved: &mdns_sd::ResolvedService) {
         })
         .collect();
     if candidates.is_empty() {
-        log::debug!("mDNS 服务无可用地址，忽略: {}", uuid);
         return;
     }
     // 排序：同网段 IPv4 > 其他 IPv4 > IPv6（真可达性由建连阶段逐个尝试确认）
@@ -286,7 +302,24 @@ fn handle_resolved(ctx_ptr: usize, resolved: &mdns_sd::ResolvedService) {
         }
     }
 
-    log::debug!("mDNS 发现设备: uuid={}, ip={}", uuid, ip);
+    let changed = {
+        let mut last = last_resolved().lock().unwrap_or_else(|e| e.into_inner());
+        match last.get(uuid) {
+            Some((prev_ip, prev_port)) if prev_ip == &ip && *prev_port == resolved.port => false,
+            _ => {
+                last.insert(uuid.to_string(), (ip.clone(), resolved.port));
+                true
+            }
+        }
+    };
+    if changed {
+        log::info!(
+            "event=mdns_device_resolved uuid={} ip={} port={}",
+            uuid,
+            ip,
+            resolved.port
+        );
+    }
     crate::send::consume_discovered_device(
         ctx,
         uuid,

@@ -545,7 +545,6 @@ pub(crate) fn consume_discovered_device(
             .unwrap_or(false)
     };
     if is_self {
-        log::debug!("忽略自身 mDNS 通告 uuid={}", uuid);
         return;
     }
     // 名称 base64 解码（与心跳路径一致），失败回退原串

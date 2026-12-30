@@ -725,12 +725,6 @@ fn process_heartbeat(ctx: &SafeContext, payload: &[u8]) -> i32 {
         return -1;
     };
     guard.heartbeat.record(&hb.uuid);
-    log::debug!(
-        "收到心跳: uuid={}, battery={}, type={}",
-        hb.uuid,
-        hb.battery,
-        hb.device_type
-    );
     drop(guard);
     let name_decoded = String::from_utf8(
         base64::engine::general_purpose::STANDARD
@@ -749,6 +743,7 @@ fn process_heartbeat(ctx: &SafeContext, payload: &[u8]) -> i32 {
             .ok()
             .and_then(|ips| ips.get(hb.uuid.as_str()).cloned())
             .unwrap_or_default();
+        let before = guard.registry.get(&hb.uuid);
         guard.registry.upsert(
             &hb.uuid,
             &name_decoded,
@@ -761,6 +756,27 @@ fn process_heartbeat(ctx: &SafeContext, payload: &[u8]) -> i32 {
         // 否则一旦出现过一次超时，connected 会永久停在 false，
         // 表现为设备「掉线后再也回不来」。
         guard.registry.mark_connected(&hb.uuid, &ip);
+        let after = guard.registry.get(&hb.uuid);
+        let changed = match (&before, &after) {
+            (None, Some(_)) => true,
+            (Some(prev), Some(next)) => {
+                !prev.connected && next.connected
+                    || prev.battery != next.battery
+                    || prev.device_type != next.device_type
+            }
+            _ => false,
+        };
+        if changed {
+            if let Some(device) = after {
+                log::info!(
+                    "event=heartbeat_state_changed uuid={} battery={} type={} online={}",
+                    device.uuid,
+                    device.battery,
+                    device.device_type,
+                    device.connected
+                );
+            }
+        }
     }
 
     let data = serde_json::json!({

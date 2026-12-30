@@ -87,6 +87,8 @@ pub struct CoreContext {
     /// mDNS 会通告多个地址（含虚拟网卡、跨网段地址），其中部分不可达。
     /// 建连失败后记入此处，后续尝试时排到最后（而非永久拉黑）。
     pub failed_ips: Mutex<HashMap<String, std::collections::HashSet<String>>>,
+    /// 建连失败状态：按 uuid 记录当前是否处于失败态，用于首次失败与恢复各记录一次日志。
+    pub connect_failed: Mutex<std::collections::HashSet<String>>,
     // 新增字段
     /// 统一心跳调度器句柄（扫描 known_devices 自动启停每设备心跳）
     pub heartbeat_scheduler: u64,
@@ -209,6 +211,7 @@ impl CoreContext {
             device_ips: Mutex::new(HashMap::new()),
             device_addrs: Mutex::new(HashMap::new()),
             failed_ips: Mutex::new(HashMap::new()),
+            connect_failed: Mutex::new(std::collections::HashSet::new()),
             pairing_sessions: HashMap::new(),
             pairing_code: None,
             pairing_code_expiry: None,

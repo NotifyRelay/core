@@ -269,7 +269,7 @@ impl HeartbeatHandle {
         // 2) 无可用会话：走统一建连入口（汇总全部已知地址逐个尝试）。
         // 只用传入的单个 IP 会在该地址过期时永久发不出心跳，对端随即判本机离线。
         let Some(transport) = crate::network::ensure_link(ctx, uuid, ip, port) else {
-            log::debug!("心跳: 建连失败 uuid={}, ip={}", uuid, ip);
+            // ensure_link 已按设备失败态记录首次失败，这里不重复输出
             return Ok(false);
         };
         Ok(transport

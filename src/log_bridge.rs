@@ -16,32 +16,41 @@ static LOG_INIT: Once = Once::new();
 
 struct PlatformLogBridge;
 
-/// 不应转发到平台的日志判定。
+/// 把一条日志格式化为平台回调消息；返回 `None` 表示不转发。
 ///
-/// 1. \`mdns_sd\` 自身的调试输出与业务无关，量大且无价值；
-/// 2. 纯调栈打点（形如 \`-> xxx;\` / \`<- xxx;\`）是历史遗留的调用追踪，
-///    频率极高会把有意义的启动/业务日志挤出 logcat 缓冲区，
-///    导致线上排查时看不到关键信息；
-/// 3. 空消息无信息量。
-fn should_skip(record: &log::Record) -> bool {
-    // Trace 级一律不转发：core 内部依赖的第三方（quinn/tokio）会输出大量
-    // 调栈追踪，对平台排障无价值且会挤掉关键日志。
+/// 消息统一为 `module=<target> <原始消息>`，平台侧据此按模块检索。
+/// 跳过规则：
+/// 1. Trace 级不转发（quinn/tokio 调栈追踪量大）；
+/// 2. `mdns_sd` 自身调试输出与业务无关；
+/// 3. 纯调栈打点（形如 `-> xxx;` / `<- xxx;`）与空消息；
+/// 4. vendor shairplay 的逐请求调试行与 `Unhandled RTSP request` 重复，
+///    只保留 `RTSP request connection_id=...` 与 `RTSP response`。
+fn format_record(record: &log::Record) -> Option<String> {
     if record.level() > log::Level::Debug {
-        return true;
+        return None;
     }
-    if record.target().starts_with("mdns_sd") {
-        return true;
+    let target = record.target();
+    if target.starts_with("mdns_sd") {
+        return None;
     }
-    // 纯调栈打点：长度很短且以箭头开头/结尾
     let msg = record.args().to_string();
     let trimmed = msg.trim();
     if trimmed.is_empty() {
-        return true;
+        return None;
     }
-
-    (trimmed.starts_with("->") || trimmed.starts_with("<-"))
+    if (trimmed.starts_with("->") || trimmed.starts_with("<-"))
         && trimmed.ends_with(';')
         && trimmed.len() <= 64
+    {
+        return None;
+    }
+    if target.contains("shairplay")
+        && trimmed.starts_with("RTSP request")
+        && !trimmed.contains("connection_id=")
+    {
+        return None;
+    }
+    Some(format!("module={} {}", target, msg))
 }
 
 impl log::Log for PlatformLogBridge {
@@ -49,15 +58,15 @@ impl log::Log for PlatformLogBridge {
         true
     }
     fn log(&self, record: &log::Record) {
-        if should_skip(record) {
+        let Some(message) = format_record(record) else {
             return;
-        }
+        };
         let val = LOG_CB.load(Ordering::Relaxed);
         if val == 0 {
             return;
         }
         let cb: LogCb = unsafe { std::mem::transmute(val) };
-        if let Ok(c_msg) = CString::new(record.args().to_string()) {
+        if let Ok(c_msg) = CString::new(message) {
             cb(record.level() as i32, c_msg.as_ptr());
         }
     }

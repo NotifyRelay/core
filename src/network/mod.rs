@@ -171,6 +171,7 @@ pub(crate) fn ensure_link(
 ) -> Option<Arc<crate::quic::QuicTransport>> {
     let transport = resident_transport(ctx)?;
     if transport.is_connected(uuid) {
+        log_connect_recovered(ctx, uuid);
         return Some(transport);
     }
 
@@ -211,7 +212,7 @@ pub(crate) fn ensure_link(
     }
 
     if candidates.is_empty() {
-        log::debug!("建连失败: 无候选地址 uuid={}", uuid);
+        log_connect_failed(ctx, uuid, "no_candidates", &candidates);
         return None;
     }
 
@@ -225,6 +226,7 @@ pub(crate) fn ensure_link(
 
     for addr in &candidates {
         if transport.connect(uuid, addr, port, None).is_ok() {
+            log_connect_recovered(ctx, uuid);
             if let Ok(guard) = ctx.lock() {
                 if let Ok(mut f) = guard.failed_ips.lock() {
                     f.remove(uuid);
@@ -236,19 +238,55 @@ pub(crate) fn ensure_link(
             }
             return Some(transport);
         }
-        log::debug!("建连失败: 地址不可达 uuid={}, addr={}:{}", uuid, addr, port);
         if let Ok(guard) = ctx.lock() {
             if let Ok(mut f) = guard.failed_ips.lock() {
                 f.entry(uuid.to_string()).or_default().insert(addr.clone());
             }
         }
     }
-    log::debug!(
-        "建连失败: 全部地址均不可达 uuid={}, tried={:?}",
-        uuid,
-        candidates
-    );
+    log_connect_failed(ctx, uuid, "all_unreachable", &candidates);
     None
+}
+
+/// 记录一次建连失败：同一设备处于失败态期间只记录首次失败，连续重试不重复输出。
+fn log_connect_failed(ctx: &crate::SafeContext, uuid: &str, reason: &str, tried: &[String]) {
+    let first = ctx
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .connect_failed
+                .lock()
+                .ok()
+                .map(|mut failed| failed.insert(uuid.to_string()))
+        })
+        .unwrap_or(false);
+    if first {
+        log::warn!(
+            "event=connect_failed uuid={} reason={} tried={:?}",
+            uuid,
+            reason,
+            tried
+        );
+    }
+}
+
+/// 记录建连恢复：仅当该设备此前处于失败态时输出一次。
+fn log_connect_recovered(ctx: &crate::SafeContext, uuid: &str) {
+    let was_failed = ctx
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .connect_failed
+                .lock()
+                .ok()
+                .map(|mut failed| failed.remove(uuid))
+        })
+        .unwrap_or(false);
+    if was_failed {
+        log::info!("event=connect_recovered uuid={}", uuid);
+    }
 }
 
 // ===== 上下文级网络入口 =====

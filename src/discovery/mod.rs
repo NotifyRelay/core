@@ -33,6 +33,8 @@ pub struct DiscoveryState {
     scanner_running: Arc<AtomicBool>,
     /// 已知设备列表（用于自动连接已配对设备）
     known_devices: Arc<Mutex<HashMap<String, KnownDevice>>>,
+    /// 已在扫描中报告过离线的设备，用于只在状态变化时记录一次
+    reported_offline: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl Default for DiscoveryState {
@@ -46,6 +48,7 @@ impl DiscoveryState {
         Self {
             scanner_running: Arc::new(AtomicBool::new(false)),
             known_devices: Arc::new(Mutex::new(HashMap::new())),
+            reported_offline: Arc::new(Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -122,6 +125,7 @@ impl DiscoveryState {
 
         let running = self.scanner_running.clone();
         let known = self.known_devices.clone();
+        let reported_offline = self.reported_offline.clone();
 
         thread::Builder::new()
             .name("discovery-scanner".to_string())
@@ -195,9 +199,18 @@ impl DiscoveryState {
                         };
 
                         if connected {
+                            if let Ok(mut seen) = reported_offline.lock() {
+                                seen.remove(&uuid);
+                            }
                             continue;
                         }
-                        log::debug!("发现扫描: 判定离线并发起握手 uuid={}, ip={}", uuid, ip);
+                        let first_offline = reported_offline
+                            .lock()
+                            .map(|mut seen| seen.insert(uuid.clone()))
+                            .unwrap_or(false);
+                        if first_offline {
+                            log::info!("event=discovery_device_offline uuid={} ip={}", uuid, ip);
+                        }
                         has_offline = true;
 
                         // 尝试握手建立连接（携带本机真实电量，避免 -1 被对端当作真实电量覆盖显示）
