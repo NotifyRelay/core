@@ -24,13 +24,19 @@ struct PlatformLogBridge;
 /// 2. `mdns_sd` 自身调试输出与业务无关；
 /// 3. 纯调栈打点（形如 `-> xxx;` / `<- xxx;`）与空消息；
 /// 4. vendor shairplay 的逐请求调试行与 `Unhandled RTSP request` 重复，
-///    只保留 `RTSP request connection_id=...` 与 `RTSP response`。
+///    只保留 `RTSP request connection_id=...` 与 `RTSP response`；
+/// 5. `quinn` / `quinn_proto` 的 DEBUG（连接驱动、包收发）只保留 WARN 及以上。
 fn format_record(record: &log::Record) -> Option<String> {
     if record.level() > log::Level::Debug {
         return None;
     }
     let target = record.target();
     if target.starts_with("mdns_sd") {
+        return None;
+    }
+    if (target.starts_with("quinn") || target.starts_with("quinn_proto"))
+        && record.level() == log::Level::Debug
+    {
         return None;
     }
     let msg = record.args().to_string();

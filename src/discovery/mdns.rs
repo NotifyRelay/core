@@ -206,11 +206,15 @@ fn handle_service_removed(ctx_ptr: usize, fullname: &str) {
     if !guard.local_uuid.is_empty() && guard.local_uuid == uuid {
         return;
     }
+    let had_known = guard.discovery.get_known_devices().contains_key(uuid);
     guard.discovery.remove_known_device(uuid);
     if let Ok(mut ips) = guard.device_ips.lock() {
         ips.remove(uuid);
     }
-    log::info!("event=mdns_service_removed uuid={}", uuid);
+    // 同一设备可能因多次广播刷新收到重复的下线事件；仅当确实清理到发现态时记录一次
+    if had_known {
+        log::debug!("event=mdns_service_removed uuid={}", uuid);
+    }
 }
 
 /// 对业务相关的 mDNS 事件输出结构化字段；其余事件不转发第三方 Debug 串。
@@ -220,7 +224,17 @@ fn log_mdns_other_event(ev: &ServiceEvent) {
             log::debug!("event=mdns_service_found fullname={}", fullname);
         }
         ServiceEvent::SearchStarted(service_type) => {
-            log::debug!("event=mdns_search_started service_type={}", service_type);
+            let summary = service_type
+                .split('[')
+                .next()
+                .map(str::trim)
+                .unwrap_or(service_type);
+            let interfaces = service_type.matches('(').count();
+            log::debug!(
+                "event=mdns_search_started service_type={} interfaces={}",
+                summary,
+                interfaces
+            );
         }
         _ => {}
     }

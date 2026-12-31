@@ -273,7 +273,7 @@ fn process_handshake(ctx: &SafeContext, payload: &[u8]) -> i32 {
             let accept = codec::accept_payload(&local_uuid, &local_pub);
             let _ = &network;
             send_via_quic(ctx, &uuid_str, crate::processing::CTRL_ACCEPT, &accept);
-            log::info!("配对自动闭环: 已配对设备 {} 握手后自动 ACCEPT", uuid_str);
+            log_auto_accept_once(ctx, &uuid_str);
         }
     }
 
@@ -286,6 +286,25 @@ fn process_handshake(ctx: &SafeContext, payload: &[u8]) -> i32 {
         &locked_remote,
     );
     0
+}
+
+/// 记录已配对设备的自动闭环：同一设备 6 秒内重复握手只记录首次，避免重连风暴刷屏。
+fn log_auto_accept_once(ctx: &SafeContext, uuid: &str) {
+    use std::time::{Duration, Instant};
+    static RECENT: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Instant>>,
+    > = std::sync::OnceLock::new();
+    let now = Instant::now();
+    let map = RECENT.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, at| now.duration_since(*at) <= Duration::from_secs(6));
+    if guard.contains_key(uuid) {
+        return;
+    }
+    guard.insert(uuid.to_string(), now);
+    drop(guard);
+    let _ = ctx;
+    log::info!("配对自动闭环: 已配对设备 {} 握手后自动 ACCEPT", uuid);
 }
 
 fn process_pairing_init(ctx: &SafeContext, payload: &[u8]) -> i32 {
@@ -757,16 +776,18 @@ fn process_heartbeat(ctx: &SafeContext, payload: &[u8]) -> i32 {
         // 表现为设备「掉线后再也回不来」。
         guard.registry.mark_connected(&hb.uuid, &ip);
         let after = guard.registry.get(&hb.uuid);
-        let changed = match (&before, &after) {
+        let online_changed = match (&before, &after) {
             (None, Some(_)) => true,
+            (Some(prev), Some(next)) => !prev.connected && next.connected,
+            _ => false,
+        };
+        let metadata_changed = match (&before, &after) {
             (Some(prev), Some(next)) => {
-                !prev.connected && next.connected
-                    || prev.battery != next.battery
-                    || prev.device_type != next.device_type
+                prev.battery != next.battery || prev.device_type != next.device_type
             }
             _ => false,
         };
-        if changed {
+        if online_changed {
             if let Some(device) = after {
                 log::info!(
                     "event=heartbeat_state_changed uuid={} battery={} type={} online={}",
@@ -774,6 +795,15 @@ fn process_heartbeat(ctx: &SafeContext, payload: &[u8]) -> i32 {
                     device.battery,
                     device.device_type,
                     device.connected
+                );
+            }
+        } else if metadata_changed {
+            if let Some(device) = after {
+                log::debug!(
+                    "event=heartbeat_metadata_changed uuid={} battery={} type={}",
+                    device.uuid,
+                    device.battery,
+                    device.device_type
                 );
             }
         }
